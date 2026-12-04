@@ -1,0 +1,824 @@
+================================================================================
+OKSCRM - HOW IT WORKS
+A complete, practical walkthrough of the Real-Estate Lead CRM
+================================================================================
+
+This document explains what OKSCRM is, what every part does, and how the pieces
+fit together at runtime. It is written for someone who wants to understand,
+run, debug, or extend the system.
+
+
+================================================================================
+1. WHAT THIS APP IS / WHAT IT DOES
+================================================================================
+
+OKSCRM is a desktop CRM for real-estate teams that work through Telegram.
+
+The problem it solves:
+  A real-estate office has several agents. Each agent may run one or more
+  Telegram accounts. The same buyer (client) often writes to more than one
+  agent, or to two accounts of the same agent. Without a shared system:
+    - two agents waste time on the same client,
+    - nobody knows who talked to whom first,
+    - messages in foreign languages are hard to follow,
+    - there is no pipeline / stage tracking.
+
+What OKSCRM does about it:
+  - Embeds Telegram Web (web.telegram.org) inside the desktop app, one isolated
+    session per Telegram account. The user logs into Telegram themselves.
+  - Automatically turns a Telegram chat into a CRM "lead" the first time it is
+    seen, and remembers which agent + which Telegram account it came through.
+  - Detects duplicate clients across agents and across accounts by matching the
+    Telegram numeric id, username, or phone number.
+  - Shows alerts/banners when an agent opens a chat that is already owned by
+    someone else (or by another one of their own accounts).
+  - Translates incoming (and optionally outgoing) messages in real time.
+  - Sends native Windows desktop notifications for new messages / new leads.
+  - Gives the owner a dashboard: leads per agent, leads per stage, duplicate
+    alerts, agent management, and Telegram account assignment.
+
+Roles:
+  - OWNER  : manages the organization, creates agents, adds/assigns Telegram
+             accounts, sees all leads and all duplicate alerts.
+  - AGENT  : sees only their own leads and only the Telegram accounts assigned
+             to them; chats with clients in the embedded Telegram views.
+
+Organizations:
+  Everything is scoped to an Organization ("org"). Multiple organizations can
+  exist in one database; users only ever see data from their own org.
+
+
+================================================================================
+2. TECH STACK AND REPOSITORY LAYOUT
+================================================================================
+
+Stack:
+  Backend  : Node.js + TypeScript, Fastify (HTTP), Socket.IO (realtime),
+             Better Auth (authentication), MongoDB via Mongoose.
+  Desktop  : Electron + React + TypeScript + Vite (electron-vite) + Tailwind.
+  Transport: REST (fetch) + WebSocket (Socket.IO) + Electron IPC.
+  Packaging: npm workspaces (monorepo, no native modules, no Python).
+
+Repository layout (top level):
+
+  okscrm/
+    package.json            Root workspace + scripts (dev:server, dev:desktop, build)
+    README.md               Setup and API overview
+    injection               Browser-side snippet for an older Telegram tracker
+                            approach (not part of the running app)
+    server/
+      package.json
+      tsconfig.json
+      .env / .env.example   Backend configuration
+      src/
+        index.ts            Fastify app: all HTTP routes + Socket.IO handlers
+        auth.ts             Better Auth configuration (username + bearer plugins)
+        models/index.ts     Mongoose schemas (Organization, TelegramAccount,
+                            Lead, DuplicateLog, QuickReplyTemplate)
+        duplicates.ts       Pure duplicate-detection helpers (no DB access)
+        origins.ts          CORS / trusted-origin logic
+        seed.ts             Optional CLI to create the first owner
+        types.ts            Shared server types (AppUser)
+      dist/                 Compiled JS (npm run build)
+    desktop/
+      package.json
+      electron.vite.config.ts
+      electron/
+        main.ts             Electron main process (windows, Telegram views, IPC)
+        preload.ts          Main-window preload: exposes window.okscrm bridge
+        preload-telegram.ts Per-Telegram-view preload: the DOM/IndexedDB bridge
+      src/
+        main.tsx            React entry
+        ui/App.tsx          The whole React UI (login, owner view, agent view)
+        ui/styles.css
+        lib/api.ts          Tiny fetch wrapper that adds the bearer token
+        lib/auth-client.ts  Better Auth React client (username sign-in)
+        types.d.ts          window.okscrm typings
+      out/                  Built main/preload/renderer (electron-vite output)
+      TELEGRAM-INTEGRATION.md  Caveats about the Telegram Web bridge
+
+
+================================================================================
+3. THE BIG PICTURE
+================================================================================
+
+                          +-------------------------------------------+
+                          |             MongoDB (Atlas)               |
+                          |  user, session, account, verification     |  <- Better Auth
+                          |  organizations, telegramaccounts, leads,  |
+                          |  duplicatelogs, quickreplytemplates       |
+                          +---------------------+---------------------+
+                                                ^
+                                                | Mongoose / driver
+                                                |
+       +----------------------------------------+-----------------------------+
+       |                          Fastify API server (port 4000)              |
+       |  /api/auth/*        Better Auth (username login, sessions, tokens)   |
+       |  /api/org/*         register first owner                             |
+       |  /api/owner/*       agent + Telegram-account management, dashboard   |
+       |  /api/agent/*       an agent's own Telegram accounts                 |
+       |  /api/leads, /api/templates                                         |
+       |  Socket.IO          lead:check_or_claim, lead:lookup_many, alerts    |
+       +----------------------------------------+-----------------------------+
+                                                ^
+                        REST (bearer token)     |      WebSocket (token)
+                                                |
+       +----------------------------------------+-----------------------------+
+       |                      Electron desktop app (one process)             |
+       |                                                                      |
+       |  Main process (electron/main.ts)                                     |
+       |    - React window (the CRM UI)                                       |
+       |    - one WebContentsView per Telegram account                        |
+       |    - tray icon, native notifications, translation calls              |
+       |    - IPC hub between the UI and each Telegram view                   |
+       |                                                                      |
+       |  Renderer (React, src/ui/App.tsx)                                    |
+       |    - login, owner dashboard, agent workspace, lead drawer            |
+       |    - holds the CRM socket; sends claim/lookup requests               |
+       |    - tells the main process which Telegram views to show             |
+       |                                                                      |
+       |  Telegram preload (electron/preload-telegram.ts)                     |
+       |    - runs inside each web.telegram.org page                          |
+       |    - observes DOM + URL + IndexedDB, reports the open peer           |
+       |    - injects translation overlays and duplicate badges               |
+       +----------------------------------------+-----------------------------+
+                                                |
+                                                v
+                                    https://web.telegram.org/k/   (per account,
+                                    isolated Electron session partition)
+
+
+================================================================================
+4. CONFIGURATION AND RUNNING IT
+================================================================================
+
+Requirements: Node 20.19+/22+, npm 10+, a MongoDB deployment (local or Atlas),
+Windows 10/11 for native notifications and tray behavior.
+
+Install:
+    npm install                (from the repository root)
+
+Backend configuration: create server/.env (server/.env.example is the template).
+Variables (all validated at startup; see server/.env.example):
+
+    NODE_ENV         development | test | production
+    PORT             API port, default 4000
+    HOST             Bind address, default 0.0.0.0
+    MONGODB_URI      MongoDB connection string (the app uses the DB in this URI)
+    BETTER_AUTH_SECRET  >= 32 characters; signs sessions/tokens
+    BETTER_AUTH_URL  Public base URL of the API, e.g. http://localhost:4000
+    CORS_ORIGIN      Comma-separated allowed web origins, e.g. http://localhost:5173
+    TRUST_PROXY      false | true | hop count (set behind a reverse proxy)
+    LOG_LEVEL        pino level, default info
+    RATE_LIMIT_MAX / RATE_LIMIT_WINDOW   per-IP API throttle
+    ALLOW_OWNER_REGISTRATION  default true in development, false in production
+    REGISTRATION_TOKEN  required (X-Registration-Token) when registration is on in production
+    ALLOW_DESKTOP_CLIENT  allow app://okscrm / file:// origins (default true)
+    ENSURE_INDEXES   create/verify MongoDB indexes at startup (default true)
+
+Run in development:
+    npm run dev:server         starts Fastify with tsx watch (rebuilds on save)
+    npm run dev:desktop        starts electron-vite dev (Vite renderer + Electron)
+
+Build / typecheck:
+    npm run build              build server (tsc) then desktop (electron-vite)
+    npm run typecheck          typecheck both workspaces
+
+The desktop app always asks for a Server URL on the login screen, so it can
+point at any API instance. Note that the server restricts CORS: any loopback
+origin (localhost/127.0.0.1, any port) is allowed outside production, and the
+explicit CORS_ORIGIN list is allowed always.
+
+
+================================================================================
+5. BACKEND: STARTUP AND AUTHENTICATION
+================================================================================
+
+Startup (server/src/index.ts):
+  1. Load .env (dotenv).
+  2. Fail fast if MONGODB_URI / BETTER_AUTH_SECRET / BETTER_AUTH_URL are missing
+     or the secret is shorter than 32 characters.
+  3. Connect Mongoose (models) and a raw MongoClient (for Better Auth and for
+     direct user/session collection reads).
+  4. Build the Fastify app, register CORS, mount /api/auth/*.
+  5. Register all REST routes and the Socket.IO server.
+  6. Backfill older leads (normalised identity keys + contacts) and start
+     listening on PORT.
+
+Authentication (server/src/auth.ts):
+  - Better Auth with the MongoDB adapter.
+  - Plugins: `username` (login by username) and `bearer` (token auth).
+  - email + password enabled, email verification NOT required.
+  - Custom user fields: orgId (required), role ("OWNER"/"AGENT"), isActive.
+  - Session lifetime: 14 days, refreshed daily.
+  - Because username login is used, each user also has a synthetic email of the
+    form "<username>@okscrm.invalid". The desktop UI signs in with
+    auth.signIn.username({ username, password }).
+
+Two Fastify "guards" wrap protected routes:
+  authenticate : resolves the bearer token to a session; rejects if the user is
+                 missing or isActive !== true.
+  ownerOnly    : authenticate + require role === "OWNER".
+
+Authorization model:
+  - Every query is filtered by the caller's orgId, so organizations are isolated.
+  - Agents are additionally filtered by assignedAgentId / claimedByAgentId, so
+    an agent only sees their own data.
+  - Owners can act across their organization.
+
+There is deliberately no hard-coded admin account. The first owner is created
+through POST /api/org/register-owner (or the seed script).
+
+
+================================================================================
+6. BACKEND: HTTP API REFERENCE
+================================================================================
+
+Public:
+  GET  /health
+       Liveness probe -> { status: "ok", service: "okscrm-api" }
+
+  POST /api/org/register-owner
+       Body: { organizationName, name, username, password }
+       Creates the Organization and its first OWNER user. Validation:
+       username 3-32 [a-zA-Z0-9_.], password 12-128, organizationName unique.
+       Returns { organization, user, token } (token = bearer token).
+
+  GET/POST /api/auth/*
+       Proxied to Better Auth (sign-in/sign-up/session/get-session, etc.).
+
+Owner-only:
+  GET   /api/owner/agents
+        List AGENT users in the org (id, name, username, isActive, createdAt).
+  POST  /api/owner/agents
+        Body: { name, username, password }. Creates an AGENT in the org.
+  PATCH /api/owner/agents/:id/status
+        Body: { isActive }. Deactivating also deletes the agent's sessions.
+  GET   /api/owner/telegram-accounts
+        All Telegram accounts in the org.
+  POST  /api/owner/telegram-accounts
+        Body: { label, phoneNumber?, proxyUrl?, assignedAgentId? }.
+  PATCH /api/owner/telegram-accounts/:id/assign
+        Body: { assignedAgentId } (or null to unassign).
+  GET   /api/owner/dashboard-stats
+        Leads per agent, leads per stage, 30 most recent duplicate alerts.
+
+Any authenticated user:
+  GET   /api/leads?stage=&archived=&limit=
+        Agents get only their own leads; owners get all. Default limit 100.
+  PATCH /api/leads/:id
+        Edit a lead (name, phone, username, budget, location, property type,
+        leadStage, notes, isArchived). Agents can only edit their own.
+  GET   /api/templates        Quick-reply templates for the org.
+  POST  /api/templates        Create a template.
+  GET   /api/agent/my-accounts
+        Owners: all accounts. Agents: only accounts assigned to them.
+  POST  /api/agent/telegram-accounts
+        Agents only: create their own Telegram account (label defaults to
+        "New session"), auto-assigned to themselves.
+  PATCH /api/agent/telegram-accounts/:id
+        Report/refresh an account's live identity: status (ONLINE/OFFLINE),
+        phoneNumber, telegramUserId, telegramUsername, telegramName,
+        profilePhoto. Identity fields are only written when non-empty, so a
+        transient OFFLINE report never erases identity data. This route also
+        detects the "same Telegram login added twice" case (see section 9).
+  DELETE /api/agent/telegram-accounts/:id
+        Remove an account.
+
+Validation everywhere is done with Zod schemas, and unknown body fields are
+rejected on strict routes.
+
+
+================================================================================
+7. DATA MODEL (MONGODB COLLECTIONS)
+================================================================================
+
+Collections created by this app (server/src/models/index.ts):
+
+Organization
+    name             unique-ish display name of the office
+    ownerUserId      id of the OWNER user
+    timestamps
+
+TelegramAccount
+    orgId, label, phoneNumber
+    telegramUserId   the real Telegram id of the logged-in account (identity!)
+    telegramUsername, telegramName, profilePhoto
+    proxyUrl         optional per-account HTTP/SOCKS5 proxy
+    assignedAgentId  which agent owns this Telegram session
+    status           ONLINE / OFFLINE
+    duplicateOfAccountId  set when the same Telegram login exists twice
+
+Lead
+    orgId
+    telegramUserId   numeric Telegram id of the CLIENT
+    telegramUsername, phoneNumber
+    usernameNorm     normalised username (lowercase, no "@")
+    phoneNorm        normalised phone (digits only, >= 7 digits)
+    contacts[]       every Telegram account that has seen this client:
+                       { accountId, agentId, agentName, firstSeenAt, lastSeenAt,
+                         accountTelegramUserId, accountUsername, accountPhoneNumber }
+    clientName
+    claimedByAgentId, claimedByAgentName, claimedViaAccountId
+    isArchived
+    budget, preferredLocation, propertyType
+    leadStage        NEW | CONTACTED | VIEWING | NEGOTIATING | CLOSED | LOST
+    notes
+    timestamps
+    Unique index on (orgId, telegramUserId); lookup indexes on usernameNorm,
+    phoneNorm, phoneNumber, agent, and stage.
+
+DuplicateLog
+    orgId, leadId, attemptedByAgentId/Name, attemptedAccountId
+    kind             OTHER_AGENT | SAME_AGENT_OTHER_ACCOUNT | ACCOUNT
+    subjectName, originalAgentName, originalAccountLabels[], detectedAt
+
+QuickReplyTemplate
+    orgId, title, content
+
+Collections owned by Better Auth (created automatically):
+    user, session, account, verification
+    (the `user` collection additionally stores orgId, role, isActive, username)
+
+
+================================================================================
+8. REALTIME LAYER (SOCKET.IO) AND LEAD CLAIMING
+================================================================================
+
+The CRM opens a Socket.IO connection with the bearer token. The server verifies
+the session in the handshake and puts the socket into rooms:
+    org:<orgId>              everyone in the org
+    org:<orgId>:owners       owners only
+    org:<orgId>:agent:<id>   one agent (for two-way duplicate notices)
+
+Server -> client events:
+    lead:status              result of a claim/check (sent to the caller)
+    lead:error               error result
+    owner:duplicate_alert    sent to owners when a duplicate is detected
+    org:new_lead             sent to owners when any agent creates a lead
+    lead:duplicate_notice    sent to the OTHER agent who already owns a client
+                             that someone else just contacted (two-way notice)
+    account:duplicate        sent to BOTH agents owning the two sessions when
+                             the same Telegram login was added twice (two-way)
+
+Client -> server events (with an acknowledgement callback):
+
+  lead:check_or_claim   -- "I just opened this client's chat" (agent action)
+      Input:  telegramUserId, telegramUsername, phoneNumber, clientName,
+              accountId, isArchived
+      Logic (simplified):
+        1. Verify the account belongs to the caller's org and (for agents)
+           is assigned to them.
+        2. Normalise identities: numeric id kept; if the route is a @username,
+           keep it as usernameNorm; phone -> phoneNorm.
+        3. If the id matches one of the org's OWN Telegram accounts, ignore it
+           (our own sessions are not clients).
+        4. If the chat is archived in Telegram, archive any matching lead and
+           return.
+        5. Find an existing lead by org + (id OR usernameNorm OR phoneNorm).
+        6. No lead  -> create it, claim it for the caller, record the contact,
+           notify owners (org:new_lead), return { isNewLead: true }.
+        7. Lead exists and owned by ANOTHER agent:
+             - If that lead is archived/LOST, re-claim it for the caller.
+             - Otherwise return { isDuplicate: true, kind: "OTHER_AGENT", ... }
+               and (rate-limited to once per 10 min) log a DuplicateLog and
+               alert owners.
+        8. Lead exists and owned by the SAME agent:
+             - Remember this Telegram account in contacts[].
+             - If a DIFFERENT account of the same agent already saw the client,
+               return { kind: "SAME_AGENT_OTHER_ACCOUNT", isOwnLead: true } and
+               log/alert.
+             - Otherwise return { isOwnLead: true }.
+
+  lead:lookup_many   -- read-only batch lookup for chat-list badges
+      Input:  accountId, peers[] (up to 300), autoImport flag
+      Logic:  match every peer against existing leads by id/username/phone.
+              With autoImport=true, unseen numeric peers are created as leads
+              owned by the caller (this is how the chat list is auto-imported).
+              The lookup also *learns*: it backfills usernameNorm/phoneNorm and
+              the account snapshot on existing leads, so a client first seen by
+              id alone can later be matched by username or phone.
+      Output: { duplicates: { peerId: { kind, agentName, accountLabels } },
+                imported, registeredIds }
+
+The renderer wires these together:
+  - The Telegram preload reports the peer it currently has open
+    (tg:peer-detected) -> renderer emits lead:check_or_claim.
+  - The preload periodically reports the visible chat list
+    (tg:chatlist-peers) -> renderer emits lead:lookup_many -> pushes the
+    results back into the Telegram view as badges (tg:set-duplicate-peers).
+
+
+================================================================================
+9. DUPLICATE DETECTION (THE CORE FEATURE)
+================================================================================
+
+Normalisation (server/src/duplicates.ts, mirrored in the preload):
+    normUsername : trim, drop leading "@", lowercase
+    normPhone    : digits only, must be >= 7 digits to count
+    isNumericId  : 3-20 digits (a Telegram user id)
+
+A client is recognised by whatever the *other* agent/account managed to see:
+    same numeric Telegram id, OR same normalised username, OR same phone.
+
+Three duplicate kinds:
+    OTHER_AGENT
+        Another agent already owns this client.
+        UI: banner "already claimed by <agent>"; the lead is NOT opened as
+        yours. Owners get an alert; a DuplicateLog row is written.
+
+    SAME_AGENT_OTHER_ACCOUNT
+        You (same agent) already contacted this client from a different Telegram
+        account of yours. It is still your lead, but the UI warns you that a
+        second account has now also contacted them. Each account that contacts a
+        client is stored on lead.contacts.
+
+    ACCOUNT
+        The same Telegram login was added as two CRM sessions. Detected on the
+        account PATCH route by matching telegramUserId or normalised phone
+        across the org's accounts; the second account gets duplicateOfAccountId,
+        a DuplicateLog, and owners are alerted.
+        (This matters because if one login were two sessions, every client would
+         look like a duplicate of themselves.)
+
+Extra rules:
+    - The org's own Telegram accounts are never treated as clients.
+    - Group/channel chats (negative ids) are ignored.
+    - Archived/LOST leads can be re-claimed by a different agent.
+    - Repeated OTHER_AGENT alerts for the same lead+agent are throttled to one
+      DuplicateLog per 10 minutes.
+    - Two-way notifications: duplicate detection is NOT one-directional. When a
+      client owned by another agent is opened, the ORIGINAL owner is also pushed
+      a `lead:duplicate_notice` (and, for the same Telegram login added twice,
+      both owning agents get an `account:duplicate`), so each side shows the
+      warning banner and raises a native notification. Every user socket joins a
+      private room `org:<orgId>:agent:<userId>` for this purpose.
+    - The "same login added twice" flag is two-way too: `duplicateOfAccountId`
+      is set on BOTH accounts, so both sessions display the duplicate marker.
+    - On server start, backfillLeads() normalises old leads and fills contacts.
+
+
+================================================================================
+10. DESKTOP APP: PROCESS MODEL AND IPC BRIDGE
+================================================================================
+
+Electron uses three kinds of JavaScript contexts:
+
+  1. Main process (electron/main.ts)
+       - Creates the CRM BrowserWindow (the React UI).
+       - Creates a WebContentsView for every Telegram account.
+       - Owns the tray icon and native Windows notifications.
+       - Performs translation HTTP calls and caches results.
+       - Acts as the IPC hub: it receives messages from the React renderer and
+         from every Telegram view, and routes them.
+
+  2. Renderer (React, src/ui/App.tsx)
+       - The CRM interface.
+       - Holds the REST client and the Socket.IO connection.
+       - Decides which Telegram account view is visible and where it sits.
+
+  3. Telegram preload (electron/preload-telegram.ts)
+       - Runs inside each web.telegram.org page.
+       - Reads/writes the Telegram DOM and IndexedDB.
+
+The React renderer cannot talk to the server on behalf of Telegram directly;
+everything flows through the main process and the renderer.
+
+Main-window bridge (electron/preload.ts) exposes window.okscrm:
+    setAccounts(accounts)        -> main creates/destroys Telegram views
+    setViewBounds(rect)          -> position the active view over the UI slot
+    activateAccount(id)          -> show that view
+    reloadAccount(id)            -> webContents.reload()
+    shutdownAccount(id) / startAccount(id)
+    insertText(text)             -> send a quick-reply into the active view
+    setDuplicatePeers(accountId, duplicates, registeredIds)
+    setRegisteredPeers(ids)
+    setTranslationSettings(...)
+    setMuted(value) / notify({title, body})
+    getActiveAccount() / show()
+    on(channel, cb)              -> subscribe to main -> renderer events
+                                    (tg:active-account, tg:account-loaded,
+                                     tg:peer-detected, tg:incoming-message,
+                                     tg:chatlist-peers, tg:status, tg:identity,
+                                     tg:session-state, app:error,
+                                     notifications:muted)
+
+Important main-process behaviors:
+    - Single-instance lock: a second copy of the app exits, because two copies
+      would share the same Telegram partitions/userData and look broken.
+    - The window "close" hides to tray instead of quitting.
+    - layoutViews() sizes the currently active Telegram view to the UI slot rect
+      (reported by the renderer with a ResizeObserver) and collapses the others
+      to 0x0.
+    - Identities are polled every 5s via IDENTITY_SCRIPT and published as
+      tg:identity (status, name, @username, phone, avatar).
+    - startIdentityWatch() guards against a destroyed view (a timer may fire
+      after an account is removed or a session reloaded).
+
+
+================================================================================
+11. TELEGRAM WEB INTEGRATION (HOW SESSIONS ACTUALLY WORK)
+================================================================================
+
+Each Telegram account is a separate Electron WebContentsView loading
+https://web.telegram.org/k/, using its own persistent session partition
+"persist:tg_<accountId>". This means cookies/localStorage/IndexedDB per account
+are fully isolated, and the user signs in to Telegram Web manually inside each
+view (the app never handles Telegram credentials).
+
+When a view is created (main.ts createTelegramView):
+    - A dedicated session partition is created.
+    - Service workers are neutralised: Telegram's service worker has caused the
+      page to hang on "loading" forever when its storage was stale, so requests
+      for /sw-*.js are cancelled and the app loads from the network.
+    - The session proxy is set: the account's proxyUrl if configured, otherwise
+      "direct". Direct mode is important — otherwise Chromium may honour the
+      system WPAD auto-detect setting and stall external requests.
+    - A WebContentsView is created with the telegram preload and the account id
+      passed as --okscrm-account-id=<id>.
+    - New-window requests open in the system browser; only https is allowed.
+    - The URL is loaded with up to 3 attempts and a 30s timeout each. If all
+      attempts fail, the UI shows: "Telegram did not open for <label>.
+      Use Reload session."
+
+What the Telegram preload observes (best-effort, documented as such):
+    - Identity: reads its own account from localStorage (user_auth / account*)
+      and Telegram's IndexedDB (tweb* databases, "users" store) to publish the
+      logged-in Telegram name, @username, phone, and avatar.
+    - Open peer: parses the URL hash (#<id> or #@username), resolves it to the
+      numeric Telegram id using Telegram's own user store, and reports the
+      client name / username / phone.
+    - Incoming messages: watches the open conversation's DOM bubble list and
+      reports new last messages (rate-limited), which produce native
+      notifications and trigger a fresh duplicate check.
+    - Chat list: scans visible chat rows (id + name), and periodically scans
+      Telegram's IndexedDB for richer data, then reports them so the CRM can
+      import/badge them.
+    - Badges: paints "TAKEN"/"DUP" tags and a heart marker on duplicate rows in
+      Telegram's own chat list, plus a small "CRM duplicates x/y" status pill.
+    - Translation: injects translated text under each message bubble and can
+      show an outgoing translation preview before sending.
+
+Caveat (from desktop/TELEGRAM-INTEGRATION.md): Telegram does not publish a
+stable DOM/IndexedDB/message-event API. This bridge is best-effort and may break
+when Telegram changes its internals. It deliberately does not claim reliable
+archive detection or full message coverage. For production-grade monitoring you
+should use a Telegram-approved Bot API or an authorized client integration
+instead of private Web internals.
+
+
+================================================================================
+12. TRANSLATION PIPELINE
+================================================================================
+
+Translation runs in the Electron main process (desktop/electron/main.ts):
+    - Incoming messages are translated into the agent's receive language.
+    - Translation is on by default and runs automatically as messages arrive.
+    - Outgoing translation (optional) shows an editable preview in the agent's
+      chosen language before the message is sent; pressing Enter in the preview
+      sends it, and the send is intercepted so the translated text goes out.
+    - Desktop notification previews are also translated, but never held up for
+      more than ~1.5s.
+
+Mechanics:
+    - The main process calls free Google translate endpoints, with a fallback
+      and a simple in-memory cache (cleared past ~3000 entries).
+    - Up to 4 translations run concurrently; identical in-flight texts share one
+      request. Outgoing previews are "priority" and skip the queue.
+    - The Telegram preload requests translations via IPC (tg:translate) and
+      renders the result as an .okscrm-translation block under the bubble.
+    - Edited messages are re-translated; failures are retried with backoff.
+    - Settings are broadcast to every Telegram view (tg:translation-settings).
+
+
+================================================================================
+13. NOTIFICATIONS AND THE TRAY
+================================================================================
+
+    - Native Windows notifications via Electron's Notification API.
+    - Suppressed when the CRM window is focused (in-app banners cover that case)
+      and when the user has muted notifications.
+    - New messages, duplicate alerts, and new-lead events all raise
+      notifications. Clicking a message notification focuses the app on the
+      right account and chat.
+    - Muting is available from the UI and from the tray menu.
+    - The tray icon offers: Open OKSCRM, Mute notifications, Quit. Closing the
+      window hides the app to the tray instead of exiting.
+
+
+================================================================================
+14. END-TO-END WALKTHROUGHS
+================================================================================
+
+A) First-time setup (owner)
+    1. Start MongoDB and `npm run dev:server`; start `npm run dev:desktop`.
+    2. On the login screen enter the Server URL and use "create owner" /
+       POST /api/org/register-owner with an organization name and credentials.
+    3. The owner logs in and sees the Owner dashboard.
+    4. In "Agents", create agent accounts (name + username + password).
+    5. In "Accounts", add Telegram account profiles and assign them to agents.
+       (Owners do not load Telegram views themselves.)
+
+B) An agent starts working
+    1. The agent logs in; the CRM loads their assigned Telegram accounts and
+       tells the main process to create one WebContentsView per account.
+    2. The agent signs in to Telegram Web inside each view (phone + code).
+    3. The preload detects the login, reports identity, and the CRM updates the
+       account's status/name/@username/phone/avatar.
+    4. The preload scans the visible chat list and the renderer calls
+       lead:lookup_many with autoImport=true, so chats become leads and
+       duplicate rows get badges.
+    5. When the agent opens a chat, the preload reports the peer; the renderer
+       calls lead:check_or_claim; the server claims or flags it.
+
+C) The duplicate scenario
+    1. Agent A opens a chat with client X -> lead created, claimed by A.
+    2. Agent B opens the same client (matched by id, username, or phone) ->
+       server returns OTHER_AGENT; B sees a banner and cannot open A's record;
+       owners receive an alert.
+    3. Alternatively, Agent A opens the same client from a second Telegram
+       account -> SAME_AGENT_OTHER_ACCOUNT; A is warned, and both accounts are
+       recorded in lead.contacts.
+
+D) Editing a lead
+    The agent edits the lead in the drawer (stage, budget, location, property
+    type, notes). PATCH /api/leads/:id saves it; owners see updated aggregates
+    on their dashboard.
+
+
+================================================================================
+15. LEAD LIFECYCLE / STAGES
+================================================================================
+
+    NEW -> CONTACTED -> VIEWING -> NEGOTIATING -> CLOSED
+                                                \-> LOST
+
+    - New leads start at NEW and are claimed by the agent + account that saw
+      them.
+    - Archived or LOST leads can be re-claimed by a different agent the next
+      time that client opens a chat.
+    - Anything can be archived; archived leads are hidden from the default
+      /api/leads listing and from duplicate matching (except for re-claim).
+
+
+================================================================================
+16. SECURITY, PRIVACY AND DESIGN CAVEATS
+================================================================================
+
+    - All data access is organization-scoped and role-checked. Agents only see
+      their own leads/accounts.
+    - Passwords are handled by Better Auth (hashed). The CRM never stores
+      Telegram credentials — Telegram login happens inside web.telegram.org.
+    - Never expose MongoDB publicly; use a managed deployment with backups and
+      least-privilege credentials.
+    - Keep BETTER_AUTH_SECRET secret and unique; rotate it if exposed. Never
+      commit .env.
+    - Telegram sessions contain private account data. Only add accounts you own
+      or are explicitly authorized to manage. Each account uses its own
+      persistent Electron partition.
+    - The Telegram Web bridge relies on undocumented internals and is
+      best-effort; it does not bypass Telegram login, MFA, or access controls.
+      Review local laws, Telegram's terms, and your organization's consent
+      policy before deploying message monitoring.
+    - Native notifications can reveal client names/message previews on a shared
+      screen; mute or avoid previews where appropriate.
+    - CORS: outside production any loopback origin is trusted; set a strict
+      CORS_ORIGIN and HTTPS API URL in production.
+
+
+================================================================================
+17. DEV INSTANCE STATE AND TROUBLESHOOTING
+================================================================================
+
+Local endpoints used during development:
+    API        http://localhost:4000   (GET /health for a quick check)
+    Renderer   http://localhost:5173   (Vite dev server, fixed port; strictPort)
+    Telegram   https://web.telegram.org/k/   (inside each account view)
+
+Development accounts in the current database (username -> password is the
+12+ character dev password you configured):
+    OWNER  username: 123456789123
+    AGENT  username: robert
+
+Common symptoms and causes:
+
+  "Telegram did not open for <label>. Use Reload session."
+      The WebContentsView failed to finish loading web.telegram.org. Check the
+      console/logs for [tg:load-failed]. The app retries three times with a 30s
+      timeout, then shows this banner; use "Reload session".
+
+  The page opens but the renderer looks frozen (spinners never resolve,
+      devtools unresponsive, page never reports "complete").
+      Almost always a mutation feedback loop in the Telegram preload: a DOM
+      write performed on every observer pass re-triggers the observer forever
+      and starves the renderer. Keep status/badge writes idempotent (only write
+      when the value actually changed). This exact class of bug was found and
+      fixed in updateHeartStatus() in electron/preload-telegram.ts.
+
+  "Port 4000 is already in use" / "Port 5173 is already in use"
+      A previous server or desktop instance is still running. Kill the old
+      process tree and restart. The Vite renderer uses strictPort on purpose so
+      it fails loudly instead of silently moving to 5174 and breaking CORS.
+
+  API calls fail with "Failed to fetch"
+      Usually CORS: the renderer is on a port the server does not trust, or the
+      API URL is wrong. Loopback origins are trusted in development.
+
+  Every client looks like a duplicate / weird duplicate alerts
+      The same Telegram login was added as two CRM accounts. Delete the extra
+      account; the CRM flags this as the ACCOUNT duplicate kind.
+
+  Typecheck / build
+      npm run typecheck        (server + desktop)
+      npm run build            (server dist + electron-vite bundles)
+
+
+================================================================================
+18. QUICK FILE MAP (WHAT TO OPEN WHEN)
+================================================================================
+
+  Adding/changing an HTTP endpoint .......... server/src/index.ts
+  Changing login / user fields .............. server/src/auth.ts
+  Changing a database collection ............ server/src/models/index.ts
+  Changing duplicate rules .................. server/src/duplicates.ts
+  CORS / trusted origins .................... server/src/origins.ts
+  First-owner CLI ........................... server/src/seed.ts
+
+  Window, tray, Telegram views, IPC, notifs . desktop/electron/main.ts
+  Main-window bridge API .................... desktop/electron/preload.ts
+  In-page Telegram DOM/IndexedDB bridge ..... desktop/electron/preload-telegram.ts
+  The whole CRM UI .......................... desktop/src/ui/App.tsx
+  UI styles ................................. desktop/src/ui/styles.css
+  REST client wrapper ....................... desktop/src/lib/api.ts
+  Auth client ............................... desktop/src/lib/auth-client.ts
+
+================================================================================
+19. PRODUCTION BUILD, INSTALLERS AND PERFORMANCE
+================================================================================
+
+Packaging (desktop/package.json):
+    npm run dist:win      (from root: npm run dist:win --workspace desktop)
+        -> electron-vite build, then electron-builder --win
+        -> desktop/release/OKSCRM <ver>.msi   (MSI, WiX)
+        -> desktop/release/OKSCRM Setup <ver>.exe  (NSIS)
+    The Electron version is pinned ("electronVersion") because electron-builder
+    needs an exact release to download binaries for. The installer icon is
+    desktop/build/icon.png (electron-builder converts it to .ico).
+
+Telegram reliability / ban-risk (desktop/electron/main.ts):
+    - Each Telegram view uses a standard current-Chrome User-Agent instead of
+      Electron's default UA (which advertises Electron/<version> and gets
+      treated as a non-standard browser).
+    - "AutomationControlled" is disabled so navigator.webdriver stays false.
+    - The stale service worker is cleared once per partition and then blocked
+      from re-installing (it caused sessions to hang on "loading").
+    - Load retry: up to 4 attempts with a 20s timeout and short backoff.
+
+Faster reload:
+    - tg:reload now restarts identity detection immediately and uses a normal
+      (cache-backed) reload, which is the fastest way to get a live session
+      back; the service-worker hang that forced hard reloads is prevented at
+      view creation.
+
+Faster / cheaper detection (desktop/electron/main.ts):
+    - Identity is watched with a light probe every 4s (localStorage + a couple
+      of DOM selectors). The expensive IndexedDB/photo scan only runs when the
+      probe changes or on a ~60s periodic refresh, so many open sessions stay
+      cheap and a signed-in session turns ONLINE quickly.
+    - The Telegram preload re-scans the visible chat list every 10s (was 20s)
+      and the IndexedDB chat list every 30s (was 60s) for quicker duplicate
+      badges.
+
+Production hardening:
+    - Renderer has a top-level React error boundary (desktop/src/main.tsx) so a
+      crash shows a Reload screen instead of a white window.
+    - The packaged shell is served from app://okscrm (a real, trusted origin)
+      instead of file://, so Better Auth origin checks and CORS work in the
+      installed app.
+    - The main window refuses to navigate away from the local app and denies
+      popups (external https links open in the system browser).
+    - Telegram views are sandboxed, navigation is pinned to web.telegram.org,
+      and only media/fullscreen/clipboard permissions are granted.
+    - IPC handlers verify whether the sender is the main window or a known
+      Telegram view.
+    - Verbose per-message logging is off in packaged builds
+      (set OKSCRM_VERBOSE=1 to force it on).
+    - Server: strict env validation, security headers (helmet), per-IP rate
+      limiting, redacted structured logs, centralized error mapping, public
+      sign-up disabled, MongoDB indexes ensured at startup, /health readiness
+      probe, and SIGINT/SIGTERM graceful shutdown (server/src/index.ts).
+
+Dead buttons fixed:
+    - Owner rail dashboard button now returns to the Overview tab.
+    - "Next group" added to the account options menu, wiring the previously
+      unused group-assignment logic (the group filter now works end to end).
+    - Owner > Agents list gained Suspend/Activate using
+      PATCH /api/owner/agents/:id/status.
+
+Note on APK: this is an Electron desktop app; an Android APK is not produced.
+A mobile client would be a separate project against the same REST + Socket.IO
+API.
+
+================================================================================
+END OF DOCUMENT
+================================================================================

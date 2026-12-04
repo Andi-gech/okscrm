@@ -1,0 +1,248 @@
+========================================================================
+OKSCRM: WHAT HAPPENS IF THE SAME TELEGRAM IS OPENED TWICE?
+(does the whole chat get duplicated?)
+========================================================================
+
+Short answer for OKSCRM:
+  - The Telegram conversation itself: NOT duplicated.
+    It is ONE chat, shown through two CRM sessions.
+  - The lead/client record in OKSCRM: NOT duplicated either.
+    There is a unique index, so the client stays a single Lead.
+  - What DOES happen: a storm of "duplicate" warnings, because each
+    session races to claim the same clients. OKSCRM explicitly flags
+    this with its "ACCOUNT" duplicate kind.
+
+So it is a FALSE duplicate alert situation, not a real copy of the chat.
+
+This file explains exactly why, using the real OKSCRM code paths.
+
+
+------------------------------------------------------------------------
+1. WHAT "OPENING THE SAME TELEGRAM" MEANS IN OKSCRM
+------------------------------------------------------------------------
+
+OKSCRM is NOT a Bot API app and NOT an MTProto library app.
+It embeds Telegram Web (https://web.telegram.org/k/) inside Electron.
+
+  - Every CRM Telegram account gets its own Electron session partition:
+        persist:tg_<accountId>
+    (desktop/electron/main.ts, createTelegramView)
+  - Each partition has its own cookies / localStorage / IndexedDB.
+  - The user logs in to Telegram MANUALLY inside each view.
+    OKSCRM never handles Telegram credentials.
+
+Because login is manual, it is entirely possible to log the SAME Telegram
+account into TWO different CRM account slots. Telegram itself permits the
+same account to be authorized on several devices/sessions at once.
+
+That is what "opening the same Telegram" means here:
+  one real Telegram login  ->  added as two OKSCRM TelegramAccount rows.
+
+
+------------------------------------------------------------------------
+2. TELEGRAM'S SIDE  ->  NO CHAT DUPLICATION
+------------------------------------------------------------------------
+
+Telegram treats the two OKSCRM views as two authorized sessions
+("devices") of the SAME account.
+
+  - It does NOT clone the chat per view.
+  - Both views receive and display the SAME conversations.
+  - A message sent once appears once; both views see it.
+  - Each view is just a separate window onto one account.
+
+Isolated partitions stop the CRM accounts from sharing local storage,
+but they do NOT create a second Telegram account. Both partitions are
+pointed at the same Telegram identity, so both show the same chats.
+
+=> Telegram = one chat, mirrored to two sessions. No duplication.
+
+
+------------------------------------------------------------------------
+3. OKSCRM'S SIDE  ->  WHERE THE "DUPLICATE" COMES FROM
+------------------------------------------------------------------------
+
+OKSCRM is organization-scoped and matches clients by:
+    - Telegram numeric user id, OR
+    - normalised username (lowercase, no "@"), OR
+    - normalised phone (digits only, >= 7 digits)
+(server/src/duplicates.ts)
+
+3a. The two sessions are detected as an ACCOUNT duplicate
+    -------------------------------------------------------
+    Route: PATCH /api/agent/telegram-accounts/:id
+    (server/src/index.ts, ~lines 219-250)
+
+    When an account goes ONLINE, OKSCRM looks for another ONLINE account
+    in the same org with the same telegramUserId or the same normPhone.
+
+    If found:
+      - account.duplicateOfAccountId = <the other account>
+      - a DuplicateLog is written with  kind: "ACCOUNT"
+      - owners get a  owner:duplicate_alert
+
+    This is the "same Telegram login added twice" case.
+    Comment in the code says it directly: it exists precisely because
+    otherwise "every client would look like a duplicate of itself".
+
+3b. Leads are NOT duplicated (unique index)
+    -----------------------------------------
+    model: server/src/models/index.ts
+
+        leadSchema.index({ orgId: 1, telegramUserId: 1 }, { unique: true });
+
+    So the same client is stored as ONE Lead row.
+    Both sessions read/write that same row.
+
+3c. But each session still runs the claim / lookup logic
+    ----------------------------------------------------
+    - When a chat is opened -> lead:check_or_claim
+    - When the chat list is scanned -> lead:lookup_many (badges/import)
+    (server/src/index.ts)
+
+    Both sessions see the same clients, so both call these for the
+    same client. The client matches the existing lead, and the lead's
+    contacts[] array gains an entry for EACH session that has seen it.
+
+    classify() then decides the "kind" (server/src/duplicates.ts):
+
+        kind = OTHER_AGENT
+            when lead.claimedByAgentId !== current user id
+        kind = SAME_AGENT_OTHER_ACCOUNT
+            when it is the same agent, but a DIFFERENT account is
+            already in lead.contacts
+        kind = NONE
+            same agent, same account
+
+    So, if the two sessions belong to:
+      - the SAME agent  -> SAME_AGENT_OTHER_ACCOUNT warnings
+      - DIFFERENT agents -> OTHER_AGENT warnings
+
+
+------------------------------------------------------------------------
+4. THE NET EFFECT
+------------------------------------------------------------------------
+
+Reality of the data:
+    Telegram chat  : 1 copy (shared, mirrored)
+    OKSCRM Lead    : 1 row (unique index on orgId + telegramUserId)
+    Lead.contacts  : grows to include both sessions
+
+What the user SEES:
+    A flood of duplicate warnings, because each client matches the lead
+    created/seen by the other session. In practice "every client looks
+    like a duplicate of itself".
+
+This is exactly documented in HOW-IT-WORKS.txt, troubleshooting:
+
+  "Every client looks like a duplicate / weird duplicate alerts
+   The same Telegram login was added as two CRM accounts. Delete the
+   extra account; the CRM flags this as the ACCOUNT duplicate kind."
+
+And in section 9 (Duplicate kinds):
+
+  "ACCOUNT: the same Telegram login was added as two CRM sessions ...
+   This matters because if one login were two sessions, every client
+   would look like a duplicate of themselves."
+
+
+------------------------------------------------------------------------
+5. SO, DOES THE WHOLE CHAT GET DUPLICATED?
+------------------------------------------------------------------------
+
+No, not literally:
+    - Telegram does not duplicate the chat.
+    - OKSCRM does not duplicate the Lead (unique index).
+    - The chat history is not copied into two records.
+
+Yes, in effect it becomes a "duplicate" mess:
+    - Two CRM sessions for one real login.
+    - Every client matches an existing lead.
+    - Duplicate alerts fire constantly.
+    - Owners get ACCOUNT + repeated client-level alerts.
+    - lead.contacts collects entries from both sessions.
+
+It is a signal / false-positive problem, not a data-copy problem.
+
+
+------------------------------------------------------------------------
+6. WHAT OKSCRM INTENDS (AND HOW TO AVOID IT)
+------------------------------------------------------------------------
+
+Intended model:
+    - One CRM Telegram account  =  one real Telegram login.
+    - Each agent uses their OWN Telegram login(s).
+    - Accounts are assigned to an agent via assignedAgentId; owners see
+      all accounts in the org but do not load the Telegram views.
+
+To avoid the duplicate storm:
+    1. Do NOT log the same Telegram login into two CRM account slots.
+       Add each real Telegram login exactly once.
+    2. If you already did: delete the extra account
+       (DELETE /api/agent/telegram-accounts/:id).
+       That is the official remedy called out in the docs.
+    3. To give a second person visibility, do NOT share one login;
+       the model is per-agent logins, with duplicate detection across
+       them (OTHER_AGENT) doing the coordination.
+    4. There is no supported "two agents on one Telegram login" mode,
+       because it breaks duplicate detection (everything self-matches).
+
+Note: OKSCRM also has a single-instance lock in Electron, so you cannot
+run two copies of the desktop app against the same userData. Adding the
+same login twice must be done as two account rows inside ONE app.
+
+
+------------------------------------------------------------------------
+7. ONE-LINE SUMMARY
+------------------------------------------------------------------------
+
+  Same Telegram opened twice in OKSCRM:
+    Telegram chat  -> one chat, mirrored, NOT duplicated.
+    OKSCRM lead    -> one row (unique orgId+telegramUserId), NOT duplicated.
+    Result         -> every client falsely matches itself, producing an
+                      ACCOUNT flag plus SAME_AGENT_OTHER_ACCOUNT or
+                      OTHER_AGENT duplicate alerts.
+    Fix            -> one CRM account per real Telegram login; delete the
+                      duplicate account.
+
+========================================================================
+8. UPDATE: TWO-WAY NOTIFICATION (WHAT THE APP NOW DOES)
+========================================================================
+
+The app no longer shows a duplicate on only one side. All three cases now
+notify BOTH sides, each with an in-app banner AND a native notification.
+
+How it is wired:
+
+  - Every signed-in user's socket joins a private room
+        org:<orgId>:agent:<userId>
+    (server/src/index.ts, io.on("connection")).
+
+  1) Two different agents, same client (OTHER_AGENT)
+     When agent B opens a client already owned by agent A, the server now
+     ALSO emits  lead:duplicate_notice  to A's private room. A sees:
+        title "Another agent contacted your client"
+        banner + native notification.
+     (Still throttled to one notice per lead+agent per 10 minutes.)
+
+  2) Same agent, two of their own accounts (SAME_AGENT_OTHER_ACCOUNT)
+     The acting agent already gets lead:status; the chat-list badge also
+     appears in both account views.
+
+  3) Same Telegram login added twice (ACCOUNT)
+     - duplicateOfAccountId is now set on BOTH accounts (two-way marker),
+       so each account card shows a "DUP LOGIN" tag.
+     - The server emits  account:duplicate  to every agent who owns one of
+       the two sessions. Both get the banner + native notification:
+          "This Telegram login is added twice ... remove one session".
+
+Desktop side:
+  desktop/src/ui/App.tsx listens for  lead:duplicate_notice  and
+  account:duplicate  in the agent socket effect, shows the warning banner
+  (describeDuplicate handles the new "perspective: original" and "ACCOUNT"
+  shapes) and raises window.okscrm.notify(...). The account card renders a
+  persistent "DUP LOGIN" tag from account.duplicateOf.
+
+  Styles: .agent-acc-dup in desktop/src/ui/styles.css.
+
+========================================================================

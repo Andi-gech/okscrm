@@ -1,0 +1,243 @@
+(function () {
+  'use strict';
+
+  // ================= CONFIGURATION =================
+  const CONFIG = {
+    BASE_FAN_WEBHOOK: 'https://your-backend.com',
+    NEW_LEAD_WEBHOOK: 'https://your-backend.com',
+    API_SECRET: 'YOUR_SECRET_TOKEN',
+    BATCH_SIZE: 500,
+    POLL_INTERVAL_MS: 3000, // Fallback check interval for new IndexedDB writes
+    SYSTEM_UIDS: new Set([777000, 42777, 333000]) // Telegram official service accounts
+  };
+
+  // Prevent double injection
+  if (window.__TG_LEAD_TRACKER_LOADED__) return;
+  window.__TG_LEAD_TRACKER_LOADED__ = true;
+
+  const log = (...args) => console.log('[TG-LeadTracker]', ...args);
+  const warn = (...args) => console.warn('[TG-LeadTracker]', ...args);
+
+  // Detect WebK (/k/) vs WebA (/a/)
+  const CLIENT_TYPE = window.location.pathname.startsWith('/a') ? 'WebA' : 'WebK';
+  log(`Initialized on ${CLIENT_TYPE}`);
+
+  // Local session deduplication cache so we don't spam your API on every chat message
+  const reportedPairs = new Set(
+    JSON.parse(sessionStorage.getItem('__tg_reported_leads') || '[]')
+  );
+
+  function markAsReported(accountUid, leadUid) {
+    const key = `${accountUid}_${leadUid}`;
+    reportedPairs.add(key);
+    sessionStorage.setItem('__tg_reported_leads', JSON.stringify([...reportedPairs]));
+  }
+
+  function isAlreadyReported(accountUid, leadUid) {
+    return reportedPairs.has(`${accountUid}_${leadUid}`);
+  }
+
+  // ================= NETWORK HELPER =================
+  async function postWithRetry(url, payload, retries = 3) {
+    for (let i = 0; i < retries; i++) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${CONFIG.API_SECRET}`
+          },
+          body: JSON.stringify(payload)
+        });
+        if (res.ok) return await res.json();
+        warn(`HTTP ${res.status} on attempt ${i + 1}`);
+      } catch (err) {
+        warn(`Network error on attempt ${i + 1}:`, err.message);
+      }
+      await new Promise((r) => setTimeout(r, 1000 * Math.pow(2, i)));
+    }
+    return null;
+  }
+
+  // ================= INDEXEDDB READER =================
+  function openDB(dbName) {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open(dbName);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  function readAllFromStore(db, storeName) {
+    return new Promise((resolve) => {
+      if (!db.objectStoreNames.contains(storeName)) return resolve([]);
+      const tx = db.transaction(storeName, 'readonly');
+      const store = tx.objectStore(storeName);
+      const req = store.getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => resolve([]);
+    });
+  }
+
+  // Extract logged-in agent's own UID from localStorage
+  function getSelfUid() {
+    try {
+      if (CLIENT_TYPE === 'WebK') {
+        const auth = JSON.parse(localStorage.getItem('user_auth') || '{}');
+        return Number(auth.id) || null;
+      } else {
+        const globalState = JSON.parse(localStorage.getItem('tt-global-state') || '{}');
+        return Number(globalState?.currentUserId) || null;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  // Parse private 1-on-1 users from Telegram Web's IndexedDB
+  async function extractPrivateContacts() {
+    const selfUid = getSelfUid();
+    if (!selfUid) return { selfUid: null, users: [] };
+
+    const validUsers = [];
+
+    if (CLIENT_TYPE === 'WebK') {
+      // WebK stores user objects in 'tweb' -> 'users' and dialogs in 'dialogs'
+      const db = await openDB('tweb');
+      const users = await readAllFromStore(db, 'users');
+      const dialogs = await readAllFromStore(db, 'dialogs');
+      db.close();
+
+      // Map dialog peerIds that actually have chat history
+      const activePeerIds = new Set(
+        dialogs
+          .map((d) => Number(d.peerId))
+          .filter((id) => id > 0) // Positive IDs in WebK = private users (negative = groups/channels)
+      );
+
+      for (const u of users) {
+        const uid = Number(u.id);
+        if (
+          uid > 0 &&
+          uid !== selfUid &&
+          !CONFIG.SYSTEM_UIDS.has(uid) &&
+          !u.pFlags?.bot &&
+          !u.bot &&
+          (activePeerIds.size === 0 || activePeerIds.has(uid))
+        ) {
+          validUsers.push({
+            uid,
+            username: u.username || u.usernames?.[0]?.username || null,
+            first_name: u.first_name || '',
+            last_name: u.last_name || '',
+            phone: u.phone || null,
+            is_bot: false
+          });
+        }
+      }
+    } else {
+      // WebA stores users in 'tt-data' -> 'users'
+      const db = await openDB('tt-data');
+      const users = await readAllFromStore(db, 'users');
+      db.close();
+
+      for (const u of users) {
+        const uid = Number(u.id);
+        if (
+          uid > 0 &&
+          uid !== selfUid &&
+          !CONFIG.SYSTEM_UIDS.has(uid) &&
+          u.type !== 'userTypeBot' &&
+          !u.isBot
+        ) {
+          validUsers.push({
+            uid,
+            username: u.usernames?.[0]?.username || u.username || null,
+            first_name: u.firstName || '',
+            last_name: u.lastName || '',
+            phone: u.phoneNumber || null,
+            is_bot: false
+          });
+        }
+      }
+    }
+
+    // Deduplicate locally by UID
+    const uniqueMap = new Map();
+    for (const user of validUsers) {
+      uniqueMap.set(user.uid, user);
+    }
+
+    return { selfUid, users: Array.from(uniqueMap.values()) };
+  }
+
+  // ================= 1. BASE FAN SCANNER (底粉扫描) =================
+  async function runBaseFanScan() {
+    const { selfUid, users } = await extractPrivateContacts();
+    if (!selfUid || users.length === 0) {
+      warn('Account not ready or 0 dialogs synced yet. Retrying in 5s...');
+      setTimeout(runBaseFanScan, 5000);
+      return;
+    }
+
+    const scanFlagKey = `__tg_base_scanned_${selfUid}`;
+    if (localStorage.getItem(scanFlagKey)) {
+      log(`Base fans already scanned for account ${selfUid}. Starting live listener...`);
+      users.forEach((u) => markAsReported(selfUid, u.uid));
+      startRealtimeListener(selfUid);
+      return;
+    }
+
+    log(`Scanning ${users.length} base fans for account ${selfUid}...`);
+
+    // Send in batches
+    for (let i = 0; i < users.length; i += CONFIG.BATCH_SIZE) {
+      const batch = users.slice(i, i + CONFIG.BATCH_SIZE);
+      await postWithRetry(CONFIG.BASE_FAN_WEBHOOK, {
+        account_uid: selfUid,
+        client_type: CLIENT_TYPE,
+        batch_index: Math.floor(i / CONFIG.BATCH_SIZE),
+        total_count: users.length,
+        fans: batch
+      });
+    }
+
+    // Mark all scanned base fans in session cache so they aren't re-reported as new leads
+    users.forEach((u) => markAsReported(selfUid, u.uid));
+    localStorage.setItem(scanFlagKey, Date.now().toString());
+    log(`Base fan sync complete (${users.length} records). Switching to live listener.`);
+
+    startRealtimeListener(selfUid);
+  }
+
+  // ================= 2. REAL-TIME NEW LEAD LISTENER =================
+  function startRealtimeListener(selfUid) {
+    log(`Real-time lead listener active for UID: ${selfUid}`);
+
+    setInterval(async () => {
+      try {
+        const { users } = await extractPrivateContacts();
+        for (const user of users) {
+          if (!isAlreadyReported(selfUid, user.uid)) {
+            log(`New conversation detected -> Lead UID: ${user.uid} (@${user.username || 'no_username'})`);
+            markAsReported(selfUid, user.uid);
+
+            await postWithRetry(CONFIG.NEW_LEAD_WEBHOOK, {
+              account_uid: selfUid,
+              lead_uid: user.uid,
+              username: user.username,
+              full_name: `${user.first_name} ${user.last_name}`.trim(),
+              phone: user.phone,
+              timestamp: Math.floor(Date.now() / 1000)
+            });
+          }
+        }
+      } catch (err) {
+        warn('Listener poll error:', err.message);
+      }
+    }, CONFIG.POLL_INTERVAL_MS);
+  }
+
+  // Start after initial page hydration
+  setTimeout(runBaseFanScan, 4000);
+})();

@@ -1,0 +1,20 @@
+{
+  "name": "okscrm",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": ["server", "desktop"],
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "dev:server": "npm --workspace server run dev",
+    "dev:desktop": "npm --workspace desktop run dev",
+    "build": "npm run build --workspace server && npm run build --workspace desktop",
+    "test": "npm run test --workspace server",
+    "typecheck": "npm run typecheck --workspace server && npm run typecheck --workspace desktop",
+    "start:server": "npm --workspace server run start",
+    "dist:win": "npm --workspace desktop run dist:win",
+    "dist:msi": "npm --workspace desktop run dist:msi",
+    "dist:nsis": "npm --workspace desktop run dist:nsis"
+  }
+}

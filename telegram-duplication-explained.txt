@@ -1,0 +1,141 @@
+========================================================================
+DOES OPENING THE SAME TELEGRAM FROM TWO AGENTS DUPLICATE THE CHAT?
+========================================================================
+
+Short answer:
+  Telegram itself does NOT duplicate the chat.
+  Your app/CRM CAN duplicate it, depending on how you read and store.
+
+There are two separate layers. Most confusion comes from mixing them up.
+
+
+------------------------------------------------------------------------
+LAYER 1: TELEGRAM'S SIDE  ->  NO DUPLICATION
+------------------------------------------------------------------------
+
+A Telegram account is ONE identity.
+
+Any number of clients logged into that same account:
+  - agent A's app
+  - agent B's app
+  - desktop client
+  - web client
+
+...all see the SAME conversations.
+
+Telegram does NOT copy the chat for each client.
+Each client is just a separate window looking at the same data.
+
+So: two agents "opening" the same Telegram account
+    = two windows on one chat.
+    = NOT two copies of the chat.
+
+The messages live once on Telegram's servers.
+They get pushed out to every connected client.
+Nothing is cloned on Telegram's side.
+
+
+------------------------------------------------------------------------
+LAYER 2: YOUR APP / CRM SIDE  ->  DUPLICATION IS POSSIBLE
+------------------------------------------------------------------------
+
+This is where "duplicated chat" actually happens.
+It depends on HOW your app receives and stores messages.
+
+There are 3 common ways to connect, and each behaves differently:
+
+
+1) BOT API - POLLING (getUpdates)  ->  NOT duplicated, but CONFLICT
+   --------------------------------------------------------------------
+   - One bot token has ONE shared update queue.
+   - If two agents / instances poll the same token, they fight
+     over the same offset.
+   - Result: Telegram may return "409 Conflict", or updates get
+     SPLIT between the two pollers.
+   - Not duplicated, but messages can be MISSED or MISROUTED.
+   - Fix: only ONE poller per token.
+
+
+2) BOT API - WEBHOOK  ->  POSSIBLE DUPLICATION
+   --------------------------------------------------------------------
+   - You tell Telegram "send updates to THIS URL".
+   - If multiple endpoints/handlers are pointed at the same bot,
+     the same update can be delivered to several of them.
+   - If each handler writes to the DB -> DUPLICATE ROWS.
+   - Fix: one webhook endpoint, and dedupe on message id.
+
+
+3) MTProto / USER ACCOUNT (this is the "login as a user" method)
+   ->  POSSIBLE DUPLICATION
+   --------------------------------------------------------------------
+   - Multiple sessions can be logged in at once.
+   - Each session receives incoming messages independently.
+   - If each session writes into the SAME database/table,
+     you get DUPLICATE ROWS for the same message.
+   - This is the most common cause of "the whole chat duplicated"
+     in a CRM.
+
+
+4) STORING CHAT HISTORY  ->  POSSIBLE DUPLICATION
+   --------------------------------------------------------------------
+   - If every time an agent "opens" the chat, the app re-fetches
+     the history and re-inserts it -> duplicates.
+   - Happens when there is no unique key on the stored message.
+
+
+------------------------------------------------------------------------
+WHY THE CRM SHOWS A DUPLICATED CHAT
+------------------------------------------------------------------------
+
+The duplication is almost never Telegram.
+It is your ingestion path:
+
+   message arrives on Telegram
+        |
+        v
+   MULTIPLE sessions / pollers / webhooks receive it
+        |
+        v
+   EACH one inserts into the database
+        |
+        v
+   SAME message stored 2+ times  ->  "duplicated chat"
+
+Telegram sent it once. Your app saved it several times.
+
+
+------------------------------------------------------------------------
+HOW TO PREVENT IT
+------------------------------------------------------------------------
+
+1. ONE consumer per Telegram account.
+   - one poller, or one webhook, or one MTProto session.
+   - never two independent readers on the same identity.
+
+2. DEDUPE with Telegram's unique id.
+   - every message has a (chat_id, message_id).
+   - add a UNIQUE constraint on that pair.
+   - use "INSERT ... ON CONFLICT DO NOTHING" (upsert).
+
+3. Do NOT re-insert history on open.
+   - treat history fetch as read-only, or upsert only.
+
+4. Keep the session/token server-side, not per agent.
+   - agents share one backend connection to Telegram.
+
+5. For Bot API polling: keep a single offset owner.
+   - multiple pollers on one token will conflict.
+
+
+------------------------------------------------------------------------
+ONE-LINE SUMMARY
+------------------------------------------------------------------------
+
+  Telegram = ONE shared chat, shown to every client (no duplication).
+  Your CRM = duplicated records ONLY IF multiple ingestion paths
+             write the same message without deduping on
+             (chat_id, message_id).
+
+  Fix = single consumer + unique constraint on (chat_id, message_id).
+
+========================================================================
