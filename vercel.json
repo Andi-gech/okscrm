@@ -1,0 +1,21 @@
+﻿{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "services": {
+    "desktop": {
+      "root": "desktop",
+      "framework": "vite"
+    },
+    "server": {
+      "root": "server",
+      "framework": "fastify"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": {
+        "service": "server"
+      }
+    }
+  ]
+}
