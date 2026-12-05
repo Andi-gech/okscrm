@@ -1,16 +1,17 @@
-{
+﻿{
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "version": 2,
-  "builds": [
-    {
-      "src": "server/api/index.ts",
-      "use": "@vercel/node"
+  "services": {
+    "server": {
+      "root": "server",
+      "framework": "fastify"
     }
-  ],
-  "routes": [
+  },
+  "rewrites": [
     {
-      "src": "/(.*)",
-      "dest": "/server/api/index.ts"
+      "source": "/(.*)",
+      "destination": {
+        "service": "server"
+      }
     }
   ]
 }

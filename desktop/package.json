@@ -78,7 +78,5 @@
       "shortcutName": "OKSCRM"
     }
   },
-  "dependencies": {
-    "socket": {}
-  }
+  "dependencies": {}
 }

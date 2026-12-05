@@ -6,7 +6,6 @@ import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
 import mongoose, { Types } from "mongoose";
 import { MongoClient } from "mongodb";
-import { Server } from "socket.io";
 import { z } from "zod";
 import { fromNodeHeaders } from "better-auth/node";
 import { createAuth } from "./auth.js";
