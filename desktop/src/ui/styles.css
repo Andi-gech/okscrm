@@ -249,16 +249,16 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color:
 
 /* Compact Top Status Bar */
 .agent-topbar {
-  height: 38px;
+  height: 60px;
   flex: none;
   background: #ffffff;
   border-bottom: 1px solid #e5e7eb;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 12px;
-  gap: 12px;
-  font-size: 12px;
+  padding: 0 10px;
+  gap: 8px;
+  font-size: 11px;
 }
 .agent-topbar-left {
   display: flex;
@@ -270,14 +270,15 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color:
   background: #eff6ff;
   color: #1d4ed8;
   font-weight: 700;
-  font-size: 11px;
-  padding: 2px 8px;
-  border-radius: 6px;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 5px;
   letter-spacing: 0.4px;
 }
 .agent-user-meta {
   color: #4b5563;
   white-space: nowrap;
+  font-size: 11px;
 }
 .agent-user-meta b {
   color: #111827;
@@ -286,9 +287,9 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color:
 .agent-session-tag {
   color: #6b7280;
   background: #f3f4f6;
-  padding: 2px 8px;
+  padding: 1px 7px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 10px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -302,18 +303,18 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color:
 .agent-vip-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   background: #ecfdf5;
   color: #15803d;
   border: 1px solid #bbf7d0;
-  padding: 2px 10px;
+  padding: 1px 8px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 600;
 }
 .agent-live-dot {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   background: #22c55e;
   display: inline-block;
@@ -321,20 +322,43 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color:
 .agent-sync-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   color: #16a34a;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 500;
-  padding: 2px 6px;
+  padding: 1px 4px;
 }
 .agent-top-icon {
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
   display: grid;
   place-items: center;
   color: #4b5563;
 }
+.window-drag { -webkit-app-region: drag; }
+.no-drag, .no-drag button, .no-drag input, .no-drag select { -webkit-app-region: no-drag; }
+.window-controls {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 6px;
+}
+.win-btn {
+  width: 40px;
+  height: 30px;
+  border: 0;
+  background: transparent;
+  color: #4b5563;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.win-btn:hover { background: #eef2f7; color: #111827; }
+.win-btn.win-close:hover { background: #e81123; color: #ffffff; }
 .agent-top-icon:hover {
   background: #f3f4f6;
   color: #111827;
@@ -469,7 +493,7 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color:
 
 /* Left Telegram Account Sidebar */
 .agent-sidebar {
-  width: 198px;
+  width: 180px;
   flex: none;
   background: #ffffff;
   border-right: 1px solid #e5e7eb;
@@ -927,7 +951,7 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color:
 
 /* Right Collapsible CRM Drawer */
 .agent-crm-drawer {
-  width: 324px;
+  width: 280px;
   flex: none;
   background: #f1f3f5;
   border-left: 1px solid #e5e7eb;

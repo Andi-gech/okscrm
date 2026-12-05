@@ -1,5 +1,6 @@
-import { app, BrowserWindow, WebContentsView, ipcMain, nativeImage, Notification, Tray, Menu, protocol, session, shell } from "electron";
-import { readFile } from "node:fs/promises";
+﻿import { app, BrowserWindow, WebContentsView, ipcMain, nativeImage, Notification, Tray, Menu, protocol, session, shell, webContents } from "electron";
+import { readFile as readFileAsync } from "node:fs/promises";
+import { readFileSync, writeFileSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 
 type Account = { _id: string; label: string; phoneNumber?: string; proxyUrl?: string; status?: string };
@@ -7,6 +8,17 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let accounts: Account[] = [];
 let activeId: string | null = null;
+
+const ACCOUNTS_CACHE = () => join(app.getPath("userData"), "telegram-accounts-cache.json");
+function readCachedAccounts(): Account[] {
+  try {
+    const parsed = JSON.parse(readFileSync(ACCOUNTS_CACHE(), "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch { return []; }
+}
+function writeCachedAccounts(next: Account[]) {
+  try { writeFileSync(ACCOUNTS_CACHE(), JSON.stringify(next), "utf8"); } catch {}
+}
 // Activation requested before the account's view finished being created; applied
 // as soon as the view exists so a click right after adding a session is not lost.
 let pendingActiveId: string | null = null;
@@ -70,13 +82,13 @@ function registerAppProtocol() {
       let filePath = requested;
       let body: Buffer;
       try {
-        body = await readFile(filePath);
+        body = await readFileAsync(filePath);
       } catch {
         // SPA fallback: a route-like path without a file extension serves the
         // shell. Asset requests still return a real 404.
         if (extname(filePath)) return new Response("Not found", { status: 404 });
         filePath = join(rendererRoot, "index.html");
-        body = await readFile(filePath);
+        body = await readFileAsync(filePath);
       }
       return new Response(new Uint8Array(body), {
         headers: { "content-type": MIME_TYPES[extname(filePath).toLowerCase()] ?? "application/octet-stream" }
@@ -491,7 +503,7 @@ async function createTelegramView(account: Account) {
   }
   // Telegram is remote content. Grant only the capabilities the web client
   // actually needs; notifications are delivered by the native app instead.
-  const allowedPermissions = new Set(["media", "fullscreen", "clipboard-sanitized-write"]);
+  const allowedPermissions = new Set(["media", "fullscreen", "clipboard-read", "clipboard-sanitized-write", "clipboard-write"]);
   try {
     ses.setPermissionRequestHandler((_webContents, permission, callback) => {
       callback(allowedPermissions.has(permission));
@@ -515,6 +527,16 @@ async function createTelegramView(account: Account) {
   view.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https:\/\//.test(url)) shell.openExternal(url);
     return { action: "deny" };
+  });
+  view.webContents.on("context-menu", (_e, params) => {
+    const menu = Menu.buildFromTemplate([
+      { role: "cut", enabled: params.editFlags.canCut },
+      { role: "copy", enabled: params.editFlags.canCopy },
+      { role: "paste", enabled: params.editFlags.canPaste },
+      { type: "separator" },
+      { role: "selectAll" }
+    ]);
+    menu.popup();
   });
   // Never let the Telegram view navigate to an arbitrary site with this
   // session/preload attached. Ordinary links open in the system browser.
@@ -594,6 +616,7 @@ async function setAccounts(next: Account[]) {
     if (!keep.has(id)) disabledSessions.delete(id);
   }
   accounts = next;
+  if (next.length) writeCachedAccounts(next);
   if (!accounts.length) customBounds = null;
   for (const account of accounts) {
     if (disabledSessions.has(account._id)) continue;
@@ -635,9 +658,25 @@ function loadTrayIcon(): Electron.NativeImage {
 }
 
 function createWindow() {
+  // Keep edit accelerators (Ctrl+C/V/X/A) working after removing the visible menu bar.
+  const focusedWc = () => webContents.getFocusedWebContents();
+  Menu.setApplicationMenu(Menu.buildFromTemplate([{
+    label: "Edit",
+    submenu: [
+      { label: "Undo", accelerator: "CmdOrCtrl+Z", click: () => focusedWc()?.undo() },
+      { label: "Redo", accelerator: "CmdOrCtrl+Shift+Z", click: () => focusedWc()?.redo() },
+      { type: "separator" },
+      { label: "Cut", accelerator: "CmdOrCtrl+X", click: () => focusedWc()?.cut() },
+      { label: "Copy", accelerator: "CmdOrCtrl+C", click: () => focusedWc()?.copy() },
+      { label: "Paste", accelerator: "CmdOrCtrl+V", click: () => focusedWc()?.paste() },
+      { label: "Select All", accelerator: "CmdOrCtrl+A", click: () => focusedWc()?.selectAll() }
+    ]
+  }]));
   mainWindow = new BrowserWindow({
     width: 1500, height: 920, minWidth: 1080, minHeight: 680,
     show: false, backgroundColor: "#0b1020",
+    frame: false,
+    autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, "../preload/index.cjs"),
       contextIsolation: true,
@@ -647,16 +686,21 @@ function createWindow() {
       devTools: !app.isPackaged
     }
   });
-  // The local shell needs no web platform permissions (no media, geolocation,
-  // notifications or clipboard access). Deny them all.
+  mainWindow.setMenuBarVisibility(false);
+  // Deny sensitive web platform permissions. Allow clipboard so copy/paste works in Telegram.
   try {
-    session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
-    session.defaultSession.setPermissionCheckHandler(() => false);
+    const allow = new Set(["clipboard-read", "clipboard-sanitized-write", "clipboard-write"]);
+    session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => callback(allow.has(permission)));
+    session.defaultSession.setPermissionCheckHandler((permission) => allow.has(permission));
   } catch {}
   mainWindow.on("ready-to-show", () => mainWindow?.show());
   mainWindow.on("resize", layoutViews);
-  mainWindow.on("maximize", layoutViews);
-  mainWindow.on("unmaximize", layoutViews);
+  mainWindow.on("maximize", () => { layoutViews(); send("window:state", { maximized: true }); });
+  mainWindow.on("unmaximize", () => { layoutViews(); send("window:state", { maximized: false }); });
+  mainWindow.on("focus", () => {
+    const active = activeId ? views.get(activeId) : null;
+    if (active && !active.webContents.isDestroyed()) active.webContents.focus();
+  });
   // The shell is a local SPA; it must never navigate away (a stray link or a
   // bad redirect would otherwise replace the whole app with a web page).
   mainWindow.webContents.on("will-navigate", (event, url) => {
@@ -681,6 +725,13 @@ function createWindow() {
     console.error("[render-process-gone]", details);
   });
   if (!app.isPackaged) mainWindow.webContents.openDevTools({ mode: "detach" });
+
+  // Restore last known Telegram accounts immediately so sessions open without waiting for the server.
+  const cachedAccounts = readCachedAccounts();
+  if (cachedAccounts.length) {
+    void setAccounts(cachedAccounts);
+  }
+
   if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
   else mainWindow.loadURL(`${APP_ORIGIN}/index.html`);
   // Re-attach any Telegram views created before this window existed.
@@ -861,7 +912,7 @@ ipcMain.on("tg:incoming-message", (event, payload: any) => {
   if (!allowTelegram(event)) return;
   if (!payload?.accountId || payload.isArchived) return;
   const account = accounts.find(item => item._id === payload.accountId);
-  const title = `${account?.label ?? "Telegram"} • New message from ${payload.senderName ?? "Client"}`;
+  const title = `${account?.label ?? "Telegram"} â€¢ New message from ${payload.senderName ?? "Client"}`;
   const preview = String(payload.messagePreview ?? "New Telegram message");
   send("tg:incoming-message", payload);
   if (!translationSettings.enabled) { notify(title, preview, payload.accountId, payload.peerId); return; }
@@ -944,3 +995,13 @@ ipcMain.on("crm:notify", (event, payload: any) => {
 });
 ipcMain.handle("tg:get-active", (event) => { requireMain(event); return activeId; });
 ipcMain.handle("app:show", (event) => { requireMain(event); return showWindow(); });
+ipcMain.handle("window:minimize", (event) => { requireMain(event); mainWindow?.minimize(); });
+ipcMain.handle("window:maximize", (event) => {
+  requireMain(event);
+  if (!mainWindow) return false;
+  if (mainWindow.isMaximized()) mainWindow.unmaximize();
+  else mainWindow.maximize();
+  return mainWindow.isMaximized();
+});
+ipcMain.handle("window:close", (event) => { requireMain(event); mainWindow?.close(); });
+ipcMain.handle("window:is-maximized", (event) => { requireMain(event); return mainWindow?.isMaximized() ?? false; });

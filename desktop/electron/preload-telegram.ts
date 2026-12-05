@@ -21,7 +21,25 @@ let translationGeneration = 0;
 let translatedNodes = new WeakSet<Element>();
 const translatingIds = new Set<string>();
 let translateReqId = 0;
+const translationCache = new Map<string, string>();
+function translationCacheKey(text: string, lang: string) { return `${lang}::${text}`; }
+function getCachedTranslation(text: string, lang: string): string {
+  return translationCache.get(translationCacheKey(text, lang)) || "";
+}
+function setCachedTranslation(text: string, lang: string, translated: string) {
+  if (!translated) return;
+  const key = translationCacheKey(text, lang);
+  if (translationCache.size > 4000 && !translationCache.has(key)) {
+    // Drop oldest entries (Map preserves insertion order).
+    const drop = Math.max(1, Math.floor(translationCache.size / 4));
+    let i = 0;
+    for (const k of translationCache.keys()) { translationCache.delete(k); if (++i >= drop) break; }
+  }
+  translationCache.set(key, translated);
+}
 function requestTranslation(text: string, targetLang: string, priority = false): Promise<string> {
+  const cached = getCachedTranslation(text, targetLang);
+  if (cached) return Promise.resolve(cached);
   return new Promise((resolve) => {
     const id = ++translateReqId;
     let done = false;
@@ -31,7 +49,9 @@ function requestTranslation(text: string, targetLang: string, priority = false):
       done = true;
       window.clearTimeout(timer);
       ipcRenderer.removeListener("tg:translate-result", onResult);
-      resolve(value);
+      const out = String(value || "");
+      if (out) setCachedTranslation(text, targetLang, out);
+      resolve(out);
     };
     const onResult = (_event: any, payload: any) => { if (payload?.id === id) finish(String(payload?.text || "")); };
     // The send preview is user-blocking, so give it a longer window than
@@ -505,9 +525,12 @@ async function detectIdentity() {
 }
 
 function ensureTranslationStyle() {
-  if (document.getElementById("okscrm-translate-style")) return;
-  const style = document.createElement("style");
-  style.id = "okscrm-translate-style";
+  let style = document.getElementById("okscrm-translate-style") as HTMLStyleElement | null;
+  if (!style) {
+    style = document.createElement("style");
+    style.id = "okscrm-translate-style";
+    document.head.appendChild(style);
+  }
   style.textContent = `
     .okscrm-translation {
       margin-top: 6px;
@@ -544,6 +567,28 @@ function ensureTranslationStyle() {
       color: inherit;
       opacity: 0.75;
     }
+    .okscrm-translation-body {
+      font-style: italic;
+    }
+    .okscrm-translation.is-loading {
+      opacity: 0.85;
+    }
+    .okscrm-translation.is-loading .okscrm-translation-body {
+      color: var(--secondary-text-color, #6b7280);
+    }
+    .okscrm-translation.is-loading .okscrm-translation-label::after {
+      content: "";
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      margin-left: 6px;
+      border: 2px solid rgba(var(--primary-color-rgb, 51,144,236), 0.25);
+      border-top-color: rgba(var(--primary-color-rgb, 51,144,236), 0.9);
+      border-radius: 50%;
+      vertical-align: -1px;
+      animation: okscrm-translate-spin 0.8s linear infinite;
+    }
+    @keyframes okscrm-translate-spin { to { transform: rotate(360deg); } }
     .bubble .okscrm-translation, .bubble-content .okscrm-translation, .message .okscrm-translation { max-width: 100%; min-width: 0; overflow: visible; }
   `;
   document.head.appendChild(style);
@@ -625,7 +670,7 @@ async function translateMessageNode(message: Element) {
   if (!raw || raw.length < 2 || raw.length > 4000) { log("translate-skip-raw", { mid: message.getAttribute("data-mid"), len: raw.length }); deferRetry(message, false); return; }
   const existing = message.querySelector<HTMLElement>(".okscrm-translation");
   if (existing) {
-    if (existing.dataset.src === raw) { translatedNodes.add(message); return; }
+    if (existing.dataset.src === raw && existing.dataset.state !== "loading") { translatedNodes.add(message); return; }
     existing.remove();
     translatedNodes.delete(message);
   }
@@ -633,28 +678,56 @@ async function translateMessageNode(message: Element) {
   if (translatingIds.has(mid)) return;
   translatingIds.add(mid);
   const generation = translationGeneration;
-  try {
-    const translated = await requestTranslation(raw, translationLang);
-    if (generation !== translationGeneration || !translationActive()) return;
-    if (!translated) { log("translate-empty-result", { mid }); deferRetry(message, true); return; }
-    if (message.querySelector(".okscrm-translation")) { log("translate-has-existing", { mid }); translatedNodes.add(message); return; }
-    log("translate-injecting", { mid, len: raw.length });
+  const host = textEl.closest(".bubble-content") || textEl.closest(".message") || message;
+  const insertOverlay = (text: string, state: "loading" | "done") => {
     ensureTranslationStyle();
+    const prev = message.querySelector<HTMLElement>(".okscrm-translation");
+    if (prev) prev.remove();
     const wrap = document.createElement("div");
-    wrap.className = "okscrm-translation";
+    wrap.className = "okscrm-translation" + (state === "loading" ? " is-loading" : "");
     wrap.dataset.src = raw;
+    wrap.dataset.state = state;
     const label = document.createElement("div");
     label.className = "okscrm-translation-label";
-    label.textContent = `Translated (${translationLang})`;
+    label.textContent = state === "loading" ? `Translating (${translationLang})...` : `Translated (${translationLang})`;
     const body = document.createElement("div");
-    body.textContent = String(translated);
+    body.className = "okscrm-translation-body";
+    body.textContent = text;
     wrap.appendChild(label);
     wrap.appendChild(body);
-    const host = textEl.closest(".bubble-content") || textEl.closest(".message") || message;
     host.appendChild(wrap);
+    return wrap;
+  };
+  try {
+    const cached = getCachedTranslation(raw, translationLang);
+    let translated = cached;
+    if (!translated) {
+      insertOverlay("Translating...", "loading");
+      translated = await requestTranslation(raw, translationLang);
+    }
+    if (generation !== translationGeneration || !translationActive()) {
+      const pending = message.querySelector<HTMLElement>(".okscrm-translation.is-loading");
+      if (pending) pending.remove();
+      return;
+    }
+    if (!translated) {
+      const pending = message.querySelector<HTMLElement>(".okscrm-translation.is-loading");
+      if (pending) pending.remove();
+      log("translate-empty-result", { mid });
+      deferRetry(message, true);
+      return;
+    }
+    if (message.querySelector(".okscrm-translation")?.dataset.state === "done" && message.querySelector(".okscrm-translation")?.dataset.src === raw) {
+      translatedNodes.add(message);
+      return;
+    }
+    log("translate-injecting", { mid, len: raw.length, cached: !!cached });
+    insertOverlay(String(translated), "done");
     translatedNodes.add(message);
     if (translateDebugCount < 20) { translateDebugCount++; log("translated-ok", { mid }); }
   } catch (e: any) {
+    const pending = message.querySelector<HTMLElement>(".okscrm-translation.is-loading");
+    if (pending) pending.remove();
     deferRetry(message, true);
     log("translate-error", { mid, err: String(e?.message || e) });
   }

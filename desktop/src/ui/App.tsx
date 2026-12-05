@@ -46,6 +46,8 @@ const stages = ["NEW", "CONTACTED", "VIEWING", "NEGOTIATING", "CLOSED", "LOST"];
 const stageTone: Record<string, string> = { NEW: "tone-new", CONTACTED: "tone-contacted", VIEWING: "tone-viewing", NEGOTIATING: "tone-negotiating", CLOSED: "tone-closed", LOST: "tone-lost" };
 
 const SESSION_KEY = "okscrm_session";
+const ACCOUNTS_CACHE_KEY = "okscrm_accounts_cache";
+const ACTIVE_ACCOUNT_KEY = "okscrm_active_account";
 
 // The API binds to IPv4. Some Electron/Chromium builds resolve "localhost" to
 // IPv6 first and fail with "Failed to fetch", so always target IPv4 loopback.
@@ -53,6 +55,33 @@ function normalizeServerUrl(value: string): string {
   const trimmed = value.trim().replace(/\/+$/, "");
   if (!trimmed) return trimmed;
   return trimmed.replace(/^(https?:\/\/)localhost(?=[:/]|$)/i, "$1127.0.0.1");
+}
+
+function readCachedAccounts(userId: string): Account[] {
+  try {
+    const raw = localStorage.getItem(ACCOUNTS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (parsed?.userId === userId && Array.isArray(parsed.accounts)) return parsed.accounts;
+  } catch {}
+  return [];
+}
+
+function writeCachedAccounts(userId: string, accounts: Account[]) {
+  try { localStorage.setItem(ACCOUNTS_CACHE_KEY, JSON.stringify({ userId, accounts })); } catch {}
+}
+
+function readCachedActiveAccount(userId: string): string {
+  try {
+    const raw = localStorage.getItem(ACTIVE_ACCOUNT_KEY);
+    if (!raw) return "";
+    const parsed = JSON.parse(raw);
+    return parsed?.userId === userId && typeof parsed.accountId === "string" ? parsed.accountId : "";
+  } catch { return ""; }
+}
+
+function writeCachedActiveAccount(userId: string, accountId: string) {
+  try { localStorage.setItem(ACTIVE_ACCOUNT_KEY, JSON.stringify({ userId, accountId })); } catch {}
 }
 
 type DuplicateAccountRef = {
@@ -136,8 +165,8 @@ export default function App() {
   const [password, setPassword] = useState("");
   const [token, setToken] = useState(saved?.token ?? "");
   const [user, setUser] = useState<User | null>(saved?.user ?? null);
-  const [accounts, setAccounts] = useState<Account[]>([]);
-  const [activeAccount, setActiveAccount] = useState("");
+  const [accounts, setAccounts] = useState<Account[]>(() => (saved?.user?.role === "AGENT" ? readCachedAccounts(saved.user.id) : []));
+  const [activeAccount, setActiveAccount] = useState(() => (saved?.user?.id ? readCachedActiveAccount(saved.user.id) : ""));
   const activeAccountRef = useRef("");
   const [leads, setLeads] = useState<Lead[]>([]);
   const [selectedLead, setSelectedLead] = useState<Lead | null>(null);
@@ -174,6 +203,7 @@ export default function App() {
     setLeads(leadData);
     setTemplates(templateData);
     if (!activeAccount && accountData[0]) setActiveAccount(accountData[0]._id);
+    if (user?.id) writeCachedAccounts(user.id, accountData);
     // Clear a stale "same login added twice" banner once the duplicate account
     // was removed/resolved. Other duplicate kinds (client owned by another agent)
     // are independent of the account list and stay until dismissed/refreshed.
@@ -235,6 +265,26 @@ export default function App() {
     if (!api || !user) return;
     loadWorkspace().catch((e) => setError(e.message));
   }, [api, user]);
+
+  // Restore cached Telegram accounts immediately so sessions open without waiting for the server.
+  useEffect(() => {
+    if (!user || user.role !== "AGENT") return;
+    const cached = readCachedAccounts(user.id);
+    if (!cached.length) return;
+    window.okscrm.setAccounts(cached).catch(() => {});
+    const cachedActive = readCachedActiveAccount(user.id);
+    if (cachedActive && cached.some((a) => a._id === cachedActive)) {
+      setActiveAccount((prev) => prev || cachedActive);
+      window.okscrm.activateAccount(cachedActive).catch(() => {});
+    } else if (!activeAccount && cached[0]) {
+      setActiveAccount(cached[0]._id);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id, user?.role]);
+
+  useEffect(() => {
+    if (user?.id && activeAccount) writeCachedActiveAccount(user.id, activeAccount);
+  }, [user?.id, activeAccount]);
 
   useEffect(() => {
     const offError = window.okscrm.on("app:error", (value) => setError(String(value)));
@@ -587,14 +637,19 @@ export default function App() {
     </aside>
 
     <main className="main-area">
-      <header className="topbar">
+      <header className="topbar window-drag">
         <div>
           <p className="eyebrow">OWNER CONTROL CENTER</p>
           <h1>Operations overview</h1>
         </div>
         <div className="topbar-actions">
-          <button className="btn-ghost" onClick={() => loadWorkspace().catch((e) => setError(e.message))}><RefreshCw size={15} /> Refresh</button>
-          <div className="user-chip"><div className="avatar">{user.name.slice(0, 1).toUpperCase()}</div><div><b>{user.name}</b><small>{user.role}</small></div></div>
+          <button className="btn-ghost no-drag" onClick={() => loadWorkspace().catch((e) => setError(e.message))}><RefreshCw size={15} /> Refresh</button>
+          <div className="user-chip no-drag"><div className="avatar">{user.name.slice(0, 1).toUpperCase()}</div><div><b>{user.name}</b><small>{user.role}</small></div></div>
+          <div className="window-controls no-drag" aria-label="Window controls">
+            <button className="win-btn" title="Minimize" onClick={() => window.okscrm.windowMinimize?.()}>–</button>
+            <button className="win-btn" title="Maximize" onClick={() => window.okscrm.windowMaximize?.()}>□</button>
+            <button className="win-btn win-close" title="Close" onClick={() => window.okscrm.windowClose?.()}>✕</button>
+          </div>
         </div>
       </header>
 
@@ -783,6 +838,13 @@ function AgentWorkspace(props: {
   const [outgoingTranslateLang, setOutgoingTranslateLang] = useState<string>(() => localStorage.getItem("okscrm_translate_outgoing_lang") || "en");
 
   const slotRef = useRef<HTMLDivElement | null>(null);
+  const [isMaximized, setIsMaximized] = useState(false);
+
+  useEffect(() => {
+    window.okscrm.windowIsMaximized?.().then((v: boolean) => setIsMaximized(!!v)).catch(() => {});
+    const off = window.okscrm.on("window:state", (p: any) => setIsMaximized(!!p?.maximized));
+    return () => { off?.(); };
+  }, []);
 
   useEffect(() => {
     const off = window.okscrm.on("tg:session-state", (payload: any) => {
@@ -932,7 +994,7 @@ function AgentWorkspace(props: {
 
   return (
     <div className="agent-shell">
-      <header className="agent-topbar">
+      <header className="agent-topbar window-drag">
         <div className="agent-topbar-left">
           <span className="agent-brand-badge">OKSCRM</span>
           <span className="agent-user-meta">User: <b>{user.name}</b></span>
@@ -941,28 +1003,19 @@ function AgentWorkspace(props: {
         <div className="agent-topbar-right">
           <span className="agent-vip-pill"><i className="agent-live-dot" /> Online · {allLeadsCount} Leads</span>
           <span className="agent-sync-pill"><Wifi size={13} /> CRM Connected</span>
-          <button className="agent-top-icon" title="Refresh workspace" onClick={onRefresh}><RefreshCw size={14} /></button>
-          <button className="agent-top-icon" title={muted ? "Unmute notifications" : "Mute notifications"} onClick={onToggleMute}>
+          <button className="agent-top-icon no-drag" title="Refresh workspace" onClick={onRefresh}><RefreshCw size={14} /></button>
+          <button className="agent-top-icon no-drag" title={muted ? "Unmute notifications" : "Mute notifications"} onClick={onToggleMute}>
             {muted ? <BellOff size={14} /> : <Bell size={14} />}
           </button>
+          <div className="window-controls no-drag" aria-label="Window controls">
+            <button className="win-btn" title="Minimize" onClick={() => window.okscrm.windowMinimize?.()}>–</button>
+            <button className="win-btn" title={isMaximized ? "Restore" : "Maximize"} onClick={() => window.okscrm.windowMaximize?.()}>{isMaximized ? "❐" : "□"}</button>
+            <button className="win-btn win-close" title="Close" onClick={() => window.okscrm.windowClose?.()}>✕</button>
+          </div>
         </div>
       </header>
 
-      {/* Reserved strip: the Telegram pane is a native view sized from this
-          layout, so showing the warning must never change the pane height. */}
-      <div className={`agent-banner-slot${duplicate ? " has-banner" : ""}`} aria-live="polite">
-        {duplicate && (
-          <div className="agent-banner-warn" title={`${describeDuplicate(duplicate).title} — ${describeDuplicate(duplicate).body}`}>
-            <div className="agent-banner-text">
-              <b>{describeDuplicate(duplicate).title}</b>
-              <span>{describeDuplicate(duplicate).body}</span>
-            </div>
-            <button onClick={onDismissDuplicate} aria-label="Dismiss duplicate warning"><X size={15} /></button>
-          </div>
-        )}
-      </div>
-
-      <div className="agent-body">
+            <div className="agent-body">
         {/* Far-Left App Icon Rail */}
         <nav className="agent-platform-rail" aria-label="Workspace navigation">
           <div className="platform-brand" title="OKSCRM">

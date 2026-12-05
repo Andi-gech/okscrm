@@ -15,8 +15,12 @@ contextBridge.exposeInMainWorld("okscrm", {
   notify: (payload: { title: string; body: string }) => ipcRenderer.send("crm:notify", payload),
   getActiveAccount: () => ipcRenderer.invoke("tg:get-active"),
   show: () => ipcRenderer.invoke("app:show"),
+  windowMinimize: () => ipcRenderer.invoke("window:minimize"),
+  windowMaximize: () => ipcRenderer.invoke("window:maximize"),
+  windowClose: () => ipcRenderer.invoke("window:close"),
+  windowIsMaximized: () => ipcRenderer.invoke("window:is-maximized"),
   on: (channel: string, callback: (payload: any) => void) => {
-    const allowed = ["tg:active-account", "tg:account-loaded", "tg:peer-detected", "tg:incoming-message", "tg:chatlist-peers", "tg:status", "tg:identity", "tg:session-state", "app:error", "notifications:muted"];
+    const allowed = ["tg:active-account", "tg:account-loaded", "tg:peer-detected", "tg:incoming-message", "tg:chatlist-peers", "tg:status", "tg:identity", "tg:session-state", "app:error", "notifications:muted", "window:state"];
     if (!allowed.includes(channel)) return () => {};
     const listener = (_event: unknown, payload: any) => callback(payload);
     ipcRenderer.on(channel, listener);

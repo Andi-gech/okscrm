@@ -16,6 +16,10 @@ declare global {
       notify(payload: { title: string; body: string }): void;
       getActiveAccount(): Promise<string | null>;
       show(): Promise<void>;
+      windowMinimize(): Promise<void>;
+      windowMaximize(): Promise<boolean>;
+      windowClose(): Promise<void>;
+      windowIsMaximized(): Promise<boolean>;
       on(channel: string, callback: (payload: any) => void): () => void;
     };
   }
