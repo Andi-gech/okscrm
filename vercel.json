@@ -1,17 +1,11 @@
-﻿{
+{
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "services": {
-    "server": {
-      "root": "server",
-      "framework": "fastify"
-    }
-  },
+  "installCommand": "npm install",
+  "buildCommand": "npm run build --workspace server",
   "rewrites": [
     {
       "source": "/(.*)",
-      "destination": {
-        "service": "server"
-      }
+      "destination": "/server/api"
     }
   ]
 }
