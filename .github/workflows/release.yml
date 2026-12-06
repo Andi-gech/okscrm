@@ -5,9 +5,6 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -22,5 +19,6 @@ jobs:
         run: npm ci
       - name: Build and publish Windows OTA release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Fine-grained PAT with Contents: Read/Write on Andi-gech/okscrm-releases
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
         run: npm run dist:publish --workspace desktop

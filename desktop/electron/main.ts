@@ -110,9 +110,14 @@ function setupAutoUpdater() {
     flushAllSessions();
   });
   autoUpdater.on("error", (err) => {
-    const msg = String(err?.message || err || "Update check failed");
-    vlog("[updater:error]", msg);
-    if (manualUpdateCheck) setUpdateStatus({ state: "error", message: msg });
+    const raw = String(err?.message || err || "Update check failed");
+    vlog("[updater:error]", raw);
+    const shortMsg = /\b404\b/i.test(raw)
+      ? "No published release found yet (404)."
+      : /ENOTFOUND|ECONNREFUSED|ERR_NAME_NOT_RESOLVED|net::/i.test(raw)
+        ? "Cannot reach update server."
+        : raw.split(/\r?\n/)[0].slice(0, 140);
+    if (manualUpdateCheck) setUpdateStatus({ state: "error", message: shortMsg });
     else setUpdateStatus({ state: "idle" });
     manualUpdateCheck = false;
   });
