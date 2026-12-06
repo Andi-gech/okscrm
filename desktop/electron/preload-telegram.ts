@@ -591,7 +591,6 @@ function ensureTranslationStyle() {
     @keyframes okscrm-translate-spin { to { transform: rotate(360deg); } }
     .bubble .okscrm-translation, .bubble-content .okscrm-translation, .message .okscrm-translation { max-width: 100%; min-width: 0; overflow: visible; }
   `;
-  document.head.appendChild(style);
 }
 
 function isDateOrServiceBubble(message: Element): boolean {
@@ -717,7 +716,8 @@ async function translateMessageNode(message: Element) {
       deferRetry(message, true);
       return;
     }
-    if (message.querySelector(".okscrm-translation")?.dataset.state === "done" && message.querySelector(".okscrm-translation")?.dataset.src === raw) {
+    const existingOverlay = message.querySelector<HTMLElement>(".okscrm-translation");
+    if (existingOverlay?.dataset.state === "done" && existingOverlay.dataset.src === raw) {
       translatedNodes.add(message);
       return;
     }
@@ -789,11 +789,6 @@ function ensureTranslationObserver() {
 let lastTranslateLog = 0;
 async function translateVisibleMessages() {
   if (!translationActive()) return;
-  if (!activePeer()) {
-    const now = Date.now();
-    if (now - lastTranslateLog > 5000) { lastTranslateLog = now; log("translate-no-peer", { hash: location.hash, href: location.href }); }
-    return;
-  }
   // Only ever look at the conversation that is currently open.
   const chatRoot = document.querySelector(".bubbles, .bubbles-inner, #column-center .chat, #column-center, .column-center");
   if (!chatRoot) {
@@ -801,10 +796,26 @@ async function translateVisibleMessages() {
     if (now - lastTranslateLog > 5000) { lastTranslateLog = now; log("translate-no-chatRoot", { peer: activePeer(), hash: location.hash }); }
     return;
   }
+  const peer = activePeer();
+  if (!peer) {
+    // Some Telegram Web K routes don't match our hash pattern; if a chat is
+    // visibly open, translate it anyway instead of doing nothing.
+    const hasMessages = !!chatRoot.querySelector("[data-mid], [data-message-id]");
+    if (!hasMessages) {
+      const now = Date.now();
+      if (now - lastTranslateLog > 5000) { lastTranslateLog = now; log("translate-no-peer", { hash: location.hash, href: location.href }); }
+      return;
+    }
+  }
   const obs = ensureTranslationObserver();
   const rawAll = Array.from(chatRoot.querySelectorAll("[data-mid], [data-message-id]"));
   // Translated nodes are rechecked cheaply for edits; everything else is queued.
-  const all = rawAll.filter((m) => !isDateOrServiceBubble(m) && !translatedNodes.has(m) && !retryNotDue(m));
+  // If Telegram re-rendered a bubble and dropped our overlay, re-translate it.
+  const all = rawAll.filter((m) => {
+    if (isDateOrServiceBubble(m) || retryNotDue(m)) return false;
+    if (!translatedNodes.has(m)) return true;
+    return !m.querySelector(".okscrm-translation");
+  });
   const now = Date.now();
   if (now - lastTranslateLog > 5000) {
     lastTranslateLog = now;
@@ -852,7 +863,11 @@ function scheduleTranslationSweep() {
 // Realtime path: translate a message the moment Telegram adds (or edits) it,
 // without waiting for the debounced sweep.
 function translateAddedNodes(mutations: MutationRecord[]) {
-  if (!translationActive() || !activePeer()) return;
+  if (!translationActive()) return;
+  if (!activePeer()) {
+    const chatRoot = document.querySelector(".bubbles, .bubbles-inner, #column-center .chat, #column-center, .column-center");
+    if (!chatRoot || !chatRoot.querySelector("[data-mid], [data-message-id]")) return;
+  }
   let queued = false;
   for (const mutation of mutations) {
     const targets: Node[] = Array.from(mutation.addedNodes);

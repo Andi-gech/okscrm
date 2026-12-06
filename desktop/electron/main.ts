@@ -811,7 +811,7 @@ function createWindow() {
   try {
     const allow = new Set(["clipboard-read", "clipboard-sanitized-write", "clipboard-write"]);
     session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => callback(allow.has(permission)));
-    session.defaultSession.setPermissionCheckHandler((permission) => allow.has(permission));
+    session.defaultSession.setPermissionCheckHandler((_webContents, permission) => allow.has(permission));
   } catch {}
   mainWindow.on("ready-to-show", () => mainWindow?.show());
   mainWindow.on("resize", layoutViews);
@@ -961,45 +961,106 @@ ipcMain.handle("tg:insert-text", (event, text: string) => {
 });
 const translationCache = new Map<string, string>();
 function delay(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
-async function doTranslate(text: string, targetLang: string): Promise<string> {
-  const key = `${targetLang}::${text}`;
-  if (translationCache.has(key)) return translationCache.get(key) || "";
+
+function extractTranslatedText(data: any): string {
+  // googleapis /translate_a/single shape: [[["translated","original",...], ...], ...]
+  if (Array.isArray(data?.[0])) {
+    const joined = data[0].map((part: any) => (Array.isArray(part) ? String(part[0] ?? "") : "")).join("").trim();
+    if (joined) return joined;
+  }
+  // clients5.google.com/translate_a/t shape: ["translated", ...] or [["translated", ...]]
+  if (Array.isArray(data)) {
+    if (typeof data[0] === "string") return data[0].trim();
+    if (Array.isArray(data[0]) && typeof data[0][0] === "string") return data[0][0].trim();
+  }
+  if (typeof data === "string") return data.trim();
+  // Some variants return {sentences:[{trans:"..."}, ...]}
+  if (Array.isArray(data?.sentences)) {
+    const joined = data.sentences.map((s: any) => String(s?.trans ?? "")).join("").trim();
+    if (joined) return joined;
+  }
+  return "";
+}
+
+async function doTranslateOnce(text: string, targetLang: string): Promise<string> {
+  const q = encodeURIComponent(text);
+  const tl = encodeURIComponent(targetLang);
   const endpoints = [
-    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(text)}`,
-    `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(targetLang)}&q=${encodeURIComponent(text)}`,
+    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${q}`,
+    `https://translate.google.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${q}`,
+    `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${tl}&q=${q}`,
   ];
+  let lastError = "";
   for (let i = 0; i < endpoints.length; i++) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+    const timer = setTimeout(() => controller.abort(), 10000);
     try {
       const res = await fetch(endpoints[i], {
-        headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json,text/plain,*/*" },
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          "Accept": "application/json,text/plain,*/*"
+        },
         signal: controller.signal
       });
       const body = await res.text();
-      if (!res.ok || !body || body.trim().startsWith("<")) { await delay(300); continue; }
-      let translated = "";
-      if (i === 0) {
-        const data = JSON.parse(body);
-        translated = Array.isArray(data?.[0]) ? data[0].map((part: any) => part?.[0] || "").join("") : "";
-      } else {
-        const data = JSON.parse(body);
-        translated = Array.isArray(data) ? (Array.isArray(data[0]) ? data[0][0] : data[0]) : (typeof data === "string" ? data : "");
-        if (typeof translated !== "string") translated = "";
+      if (!res.ok) {
+        lastError = `HTTP ${res.status}`;
+        await delay(250);
+        continue;
       }
-      translated = translated.trim();
-      if (translated) {
-        if (translationCache.size > 3000) translationCache.clear();
-        translationCache.set(key, translated);
-        return translated;
+      if (!body || body.trim().startsWith("<")) {
+        lastError = "non-json response";
+        await delay(250);
+        continue;
       }
+      let data: any;
+      try { data = JSON.parse(body); } catch { data = body; }
+      const translated = extractTranslatedText(data).trim();
+      if (translated) return translated;
+      lastError = "empty translation";
     } catch (e: any) {
-      if (i === endpoints.length - 1) console.log("[tg:translate] error", String(e?.message || e));
+      lastError = String(e?.message || e);
     } finally {
       clearTimeout(timer);
     }
   }
+  if (lastError) console.log("[tg:translate] failed", targetLang, lastError, "text:", text.slice(0, 40));
   return "";
+}
+
+async function doTranslate(text: string, targetLang: string): Promise<string> {
+  const key = `${targetLang}::${text}`;
+  if (translationCache.has(key)) return translationCache.get(key) || "";
+
+  // Keep GET URLs safely under browser/proxy limits by chunking long messages.
+  const chunks: string[] = [];
+  const maxChunk = 1200;
+  if (text.length <= maxChunk) {
+    chunks.push(text);
+  } else {
+    let remaining = text;
+    while (remaining.length > maxChunk) {
+      let cut = remaining.lastIndexOf("\n", maxChunk);
+      if (cut < maxChunk * 0.5) cut = remaining.lastIndexOf(" ", maxChunk);
+      if (cut < maxChunk * 0.5) cut = maxChunk;
+      chunks.push(remaining.slice(0, cut));
+      remaining = remaining.slice(cut).trimStart();
+    }
+    if (remaining) chunks.push(remaining);
+  }
+
+  const out: string[] = [];
+  for (const chunk of chunks) {
+    const translated = await doTranslateOnce(chunk, targetLang);
+    if (!translated) return "";
+    out.push(translated);
+  }
+  const joined = out.join("\n").trim();
+  if (joined) {
+    if (translationCache.size > 3000) translationCache.clear();
+    translationCache.set(key, joined);
+  }
+  return joined;
 }
 ipcMain.handle("tg:set-translation", (event, settings: any) => {
   requireMain(event);
