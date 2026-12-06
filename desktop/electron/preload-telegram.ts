@@ -37,29 +37,31 @@ function setCachedTranslation(text: string, lang: string, translated: string) {
   }
   translationCache.set(key, translated);
 }
-function requestTranslation(text: string, targetLang: string, priority = false): Promise<string> {
+function requestTranslation(text: string, targetLang: string, priority = false): Promise<{ text: string; error?: string }> {
   const cached = getCachedTranslation(text, targetLang);
-  if (cached) return Promise.resolve(cached);
+  if (cached) return Promise.resolve({ text: cached });
   return new Promise((resolve) => {
     const id = ++translateReqId;
     let done = false;
     let timer = 0;
-    const finish = (value: string) => {
+    const finish = (value: string, error?: string) => {
       if (done) return;
       done = true;
       window.clearTimeout(timer);
       ipcRenderer.removeListener("tg:translate-result", onResult);
       const out = String(value || "");
       if (out) setCachedTranslation(text, targetLang, out);
-      resolve(out);
+      resolve({ text: out, error: error || undefined });
     };
-    const onResult = (_event: any, payload: any) => { if (payload?.id === id) finish(String(payload?.text || "")); };
+    const onResult = (_event: any, payload: any) => {
+      if (payload?.id === id) finish(String(payload?.text || ""), String(payload?.error || ""));
+    };
     // The send preview is user-blocking, so give it a longer window than
     // background message overlays (and main runs it with priority).
-    timer = window.setTimeout(() => finish(""), priority ? 20000 : 12000);
+    timer = window.setTimeout(() => finish("", "Translation timed out"), priority ? 20000 : 12000);
     ipcRenderer.on("tg:translate-result", onResult);
     try { ipcRenderer.send("tg:translate", { id, text, targetLang, priority }); }
-    catch { finish(""); }
+    catch (e: any) { finish("", String(e?.message || e || "Translation request failed")); }
   });
 }
 
@@ -733,9 +735,12 @@ async function translateMessageNode(message: Element) {
   try {
     const cached = getCachedTranslation(raw, translationLang);
     let translated = cached;
+    let translateError = "";
     if (!translated) {
       insertOverlay("Translating...", "loading");
-      translated = await requestTranslation(raw, translationLang);
+      const result = await requestTranslation(raw, translationLang);
+      translated = result.text;
+      translateError = result.error || "";
     }
     if (generation !== translationGeneration || !translationActive()) {
       const pending = message.querySelector<HTMLElement>(".okscrm-translation.is-loading");
@@ -743,9 +748,10 @@ async function translateMessageNode(message: Element) {
       return;
     }
     if (!translated) {
-      log("translate-empty-result", { mid });
+      const errText = translateError || "Translation failed";
+      log("translate-empty-result", { mid, error: errText });
       deferRetry(message, true);
-      insertOverlay("Could not translate this message. Check your connection and retry.", "error");
+      insertOverlay(errText, "error");
       return;
     }
     const existingOverlay = message.querySelector<HTMLElement>(".okscrm-translation");
@@ -1199,14 +1205,15 @@ async function showOutgoingPreview(original: string) {
   });
 
   try {
-    const translated = await requestTranslation(original, outgoingTranslateLang, true);
+    const result = await requestTranslation(original, outgoingTranslateLang, true);
+    const translated = result.text;
     if (outgoingPreviewEl !== wrap) return;
     if (!translated) {
       ta.disabled = false;
       ta.value = original;
       sendBtn.disabled = false;
       status.className = "okscrm-outgoing-preview-status";
-      status.textContent = "Translation failed - you can edit or send original.";
+      status.textContent = `Translation failed: ${result.error || "Unknown error"}. You can edit or send original.`;
       return;
     }
     ta.disabled = false;
@@ -1222,7 +1229,7 @@ async function showOutgoingPreview(original: string) {
     ta.value = original;
     sendBtn.disabled = false;
     status.className = "okscrm-outgoing-preview-status";
-    status.textContent = "Translation error - you can edit or send original.";
+    status.textContent = `Translation error: ${String(e?.message || e || "Unknown error")}. You can edit or send original.`;
   }
 }
 

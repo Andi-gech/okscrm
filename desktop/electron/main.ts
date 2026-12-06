@@ -982,7 +982,9 @@ function extractTranslatedText(data: any): string {
   return "";
 }
 
-async function doTranslateOnce(text: string, targetLang: string): Promise<string> {
+type TranslateResult = { text: string; error?: string };
+
+async function doTranslateOnce(text: string, targetLang: string): Promise<TranslateResult> {
   const q = encodeURIComponent(text);
   const tl = encodeURIComponent(targetLang);
   const endpoints = [
@@ -1004,33 +1006,35 @@ async function doTranslateOnce(text: string, targetLang: string): Promise<string
       });
       const body = await res.text();
       if (!res.ok) {
-        lastError = `HTTP ${res.status}`;
+        const detail = body ? body.slice(0, 180).replace(/\s+/g, " ").trim() : "";
+        lastError = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}${detail ? `: ${detail}` : ""}`;
         await delay(250);
         continue;
       }
       if (!body || body.trim().startsWith("<")) {
-        lastError = "non-json response";
+        lastError = "Translation service returned a non-JSON response";
         await delay(250);
         continue;
       }
       let data: any;
       try { data = JSON.parse(body); } catch { data = body; }
       const translated = extractTranslatedText(data).trim();
-      if (translated) return translated;
-      lastError = "empty translation";
+      if (translated) return { text: translated };
+      lastError = "Translation service returned an empty result";
     } catch (e: any) {
       lastError = String(e?.message || e);
     } finally {
       clearTimeout(timer);
     }
   }
-  if (lastError) console.log("[tg:translate] failed", targetLang, lastError, "text:", text.slice(0, 40));
-  return "";
+  const error = lastError || "Translation failed";
+  console.log("[tg:translate] failed", targetLang, error, "text:", text.slice(0, 40));
+  return { text: "", error };
 }
 
-async function doTranslate(text: string, targetLang: string): Promise<string> {
+async function doTranslate(text: string, targetLang: string): Promise<TranslateResult> {
   const key = `${targetLang}::${text}`;
-  if (translationCache.has(key)) return translationCache.get(key) || "";
+  if (translationCache.has(key)) return { text: translationCache.get(key) || "" };
 
   // Keep GET URLs safely under browser/proxy limits by chunking long messages.
   const chunks: string[] = [];
@@ -1052,15 +1056,15 @@ async function doTranslate(text: string, targetLang: string): Promise<string> {
   const out: string[] = [];
   for (const chunk of chunks) {
     const translated = await doTranslateOnce(chunk, targetLang);
-    if (!translated) return "";
-    out.push(translated);
+    if (!translated.text) return { text: "", error: translated.error || "Translation failed" };
+    out.push(translated.text);
   }
   const joined = out.join("\n").trim();
   if (joined) {
     if (translationCache.size > 3000) translationCache.clear();
     translationCache.set(key, joined);
   }
-  return joined;
+  return { text: joined };
 }
 ipcMain.handle("tg:set-translation", (event, settings: any) => {
   requireMain(event);
@@ -1080,7 +1084,7 @@ ipcMain.handle("tg:set-translation", (event, settings: any) => {
 // behind one slow request; identical in-flight texts share one request.
 let translateActive = 0;
 const translateWaiters: Array<() => void> = [];
-const translateInflight = new Map<string, Promise<string>>();
+const translateInflight = new Map<string, Promise<TranslateResult>>();
 async function withTranslateSlot<T>(job: () => Promise<T>, priority = false): Promise<T> {
   // Outgoing "translate before send" previews are user-blocking: they run
   // immediately instead of queueing behind incoming-message overlays.
@@ -1089,10 +1093,10 @@ async function withTranslateSlot<T>(job: () => Promise<T>, priority = false): Pr
   try { return await job(); }
   finally { translateActive--; translateWaiters.shift()?.(); }
 }
-function translateText(text: string, targetLang: string, priority = false): Promise<string> {
+function translateText(text: string, targetLang: string, priority = false): Promise<TranslateResult> {
   const key = `${targetLang}::${text}`;
   const cached = translationCache.get(key);
-  if (cached) return Promise.resolve(cached);
+  if (cached) return Promise.resolve({ text: cached });
   const running = translateInflight.get(key);
   if (running) return running;
   const job = withTranslateSlot(() => doTranslate(text, targetLang), priority).finally(() => translateInflight.delete(key));
@@ -1104,15 +1108,15 @@ ipcMain.on("tg:translate", async (event, payload: any) => {
   const id = payload?.id;
   const text = String(payload?.text || "").trim();
   const targetLang = String(payload?.targetLang || translationSettings.targetLang || "en");
-  const reply = (out: string) => {
-    try { event.sender.send("tg:translate-result", { id, text: out }); } catch {}
+  const reply = (result: TranslateResult) => {
+    try { event.sender.send("tg:translate-result", { id, text: result.text || "", error: result.error || "" }); } catch {}
   };
-  if (!text) return reply("");
+  if (!text) return reply({ text: "" });
   const priority = payload?.priority === true;
   vlog("[tg:translate] start", targetLang, priority ? "(priority)" : "", text.slice(0, 30));
-  const out = await translateText(text, targetLang, priority).catch(() => "");
-  vlog("[tg:translate] done", targetLang, String(out).slice(0, 30));
-  reply(String(out || ""));
+  const out = await translateText(text, targetLang, priority).catch((e: any) => ({ text: "", error: String(e?.message || e) }));
+  vlog("[tg:translate] done", targetLang, String(out.text || out.error || "").slice(0, 60));
+  reply(out);
 });
 ipcMain.handle("notifications:set-muted", (event, value: boolean) => {
   requireMain(event);
@@ -1134,9 +1138,15 @@ ipcMain.on("tg:incoming-message", (event, payload: any) => {
   send("tg:incoming-message", payload);
   if (!translationSettings.enabled) { notify(title, preview, payload.accountId, payload.peerId); return; }
   // Show the alert in the agent's language, but never hold it up for more than 1.5s.
-  Promise.race([translateText(preview, translationSettings.targetLang), delay(1500).then(() => "")])
-    .catch(() => "")
-    .then((translated) => notify(title, translated && translated.toLowerCase() !== preview.toLowerCase() ? `${translated}\n(${preview.slice(0, 80)})` : preview, payload.accountId, payload.peerId));
+  Promise.race([
+    translateText(preview, translationSettings.targetLang),
+    delay(1500).then(() => ({ text: "", error: "timeout" } as TranslateResult))
+  ])
+    .catch(() => ({ text: "", error: "failed" } as TranslateResult))
+    .then((result) => {
+      const translated = String(result?.text || "");
+      notify(title, translated && translated.toLowerCase() !== preview.toLowerCase() ? `${translated}\n(${preview.slice(0, 80)})` : preview, payload.accountId, payload.peerId);
+    });
 });
 ipcMain.on("tg:chatlist-peers", (event, payload: any) => {
   if (!allowTelegram(event)) return;
