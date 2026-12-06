@@ -1102,16 +1102,139 @@ function ensureOutgoingPreviewStyle() {
   const style = document.createElement("style");
   style.id = "okscrm-outgoing-preview-style";
   style.textContent = `
-    .okscrm-outgoing-preview { position: absolute; left: 12px; right: 12px; bottom: calc(100% + 8px); z-index: 9999; background: var(--surface-color, #fff); color: var(--primary-text-color, #111827); border: 1px solid rgba(var(--primary-color-rgb,51,144,236),0.2); border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.12); padding: 10px; font-size: 14px; }
-    .okscrm-outgoing-preview-title { font-size: 11px; font-weight: 700; letter-spacing: .03em; text-transform: uppercase; color: var(--secondary-text-color,#6b7280); margin-bottom: 6px; }
-    .okscrm-outgoing-preview-original { font-size: 12px; color: var(--secondary-text-color,#6b7280); margin-bottom: 8px; white-space: pre-wrap; max-height: 72px; overflow: auto; }
-    .okscrm-outgoing-preview-text { width: 100%; min-height: 56px; max-height: 160px; resize: vertical; border: 1px solid rgba(0,0,0,0.12); border-radius: 8px; padding: 8px; font: inherit; color: inherit; background: var(--surface-color,#fff); box-sizing: border-box; }
-    .okscrm-outgoing-preview-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
-    .okscrm-outgoing-preview-btn { border: 0; border-radius: 8px; padding: 7px 12px; font: inherit; cursor: pointer; }
-    .okscrm-outgoing-preview-btn.cancel { background: rgba(0,0,0,0.06); color: inherit; }
-    .okscrm-outgoing-preview-btn.send { background: var(--primary-color,#3390ec); color: #fff; font-weight: 600; }
-    .okscrm-outgoing-preview-status { font-size: 12px; color: var(--secondary-text-color,#6b7280); margin-top: 6px; }
-    .okscrm-outgoing-preview-status.loading::after { content: ""; display: inline-block; width: 1em; text-align: left; animation: okscrm-dots 1.2s steps(4, end) infinite; }
+    .okscrm-outgoing-preview {
+      position: absolute; left: 12px; right: 12px; bottom: calc(100% + 10px); z-index: 9999;
+      background: color-mix(in srgb, var(--surface-color, #ffffff) 92%, #eef6ff 8%);
+      color: var(--primary-text-color, #111827);
+      border: 1px solid rgba(var(--primary-color-rgb, 51,144,236), 0.18);
+      border-radius: 16px;
+      box-shadow: 0 14px 40px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.08);
+      padding: 14px;
+      font-size: 14px;
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      overflow: hidden;
+      transform-origin: bottom center;
+      animation: okscrm-preview-in .18s ease-out;
+    }
+    @keyframes okscrm-preview-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: translateY(0) scale(1); } }
+    .okscrm-outgoing-preview::before {
+      content: ""; position: absolute; inset: 0 0 auto 0; height: 3px;
+      background: linear-gradient(90deg, rgba(var(--primary-color-rgb,51,144,236),0.95), rgba(99,179,237,0.75), rgba(var(--primary-color-rgb,51,144,236),0.95));
+      opacity: 0.9;
+    }
+    .okscrm-outgoing-preview-head { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px; }
+    .okscrm-outgoing-preview-title {
+      font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+      color: var(--primary-color, #3390ec); display:flex; align-items:center; gap:8px;
+    }
+    .okscrm-outgoing-preview-badge {
+      font-size: 10px; font-weight: 700; padding: 4px 8px; border-radius: 999px;
+      background: rgba(var(--primary-color-rgb,51,144,236),0.10); color: var(--primary-color,#3390ec);
+      border: 1px solid rgba(var(--primary-color-rgb,51,144,236),0.14); white-space: nowrap;
+    }
+    .okscrm-outgoing-preview-label {
+      font-size: 11px; font-weight: 600; color: var(--secondary-text-color,#6b7280);
+      margin: 0 0 6px; letter-spacing: .01em;
+    }
+    .okscrm-outgoing-preview-original {
+      font-size: 12px; color: var(--secondary-text-color,#6b7280); margin-bottom: 10px;
+      white-space: pre-wrap; max-height: 72px; overflow: auto;
+      padding: 8px 10px; border-radius: 10px;
+      background: rgba(127,127,127,0.06); border: 1px solid rgba(127,127,127,0.10);
+    }
+    .okscrm-outgoing-preview-text {
+      width: 100%; min-height: 72px; max-height: 180px; resize: vertical;
+      border: 1px solid rgba(var(--primary-color-rgb,51,144,236),0.18);
+      border-radius: 12px; padding: 10px 12px; font: inherit; line-height: 1.45;
+      color: inherit; background: var(--surface-color,#fff); box-sizing: border-box;
+      outline: none; transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
+    }
+    .okscrm-outgoing-preview-text:focus {
+      border-color: rgba(var(--primary-color-rgb,51,144,236),0.45);
+      box-shadow: 0 0 0 3px rgba(var(--primary-color-rgb,51,144,236),0.10);
+    }
+    .okscrm-outgoing-preview-text[disabled] {
+      opacity: 1; color: var(--secondary-text-color,#6b7280);
+      background: rgba(127,127,127,0.04);
+    }
+    .okscrm-outgoing-preview-loading {
+      border: 1px solid rgba(var(--primary-color-rgb,51,144,236),0.14);
+      border-radius: 14px;
+      padding: 14px 14px 12px;
+      background:
+        linear-gradient(180deg, rgba(var(--primary-color-rgb,51,144,236),0.06), rgba(var(--primary-color-rgb,51,144,236),0.02)),
+        var(--surface-color,#fff);
+      overflow: hidden;
+      position: relative;
+    }
+    .okscrm-outgoing-preview-loading::after {
+      content: "";
+      position: absolute; inset: 0;
+      transform: translateX(-100%);
+      background: linear-gradient(90deg, transparent, rgba(255,255,255,0.55), transparent);
+      animation: okscrm-sheen 1.5s ease-in-out infinite;
+      pointer-events: none;
+    }
+    @keyframes okscrm-sheen { 100% { transform: translateX(100%); } }
+    .okscrm-outgoing-preview-skeleton { display:flex; flex-direction:column; gap:10px; }
+    .okscrm-outgoing-preview-skeleton span {
+      display:block; height: 10px; border-radius: 999px;
+      background: linear-gradient(90deg, rgba(var(--primary-color-rgb,51,144,236),0.10) 0%, rgba(var(--primary-color-rgb,51,144,236),0.22) 45%, rgba(var(--primary-color-rgb,51,144,236),0.10) 100%);
+      background-size: 220% 100%;
+      animation: okscrm-shimmer 1.25s ease-in-out infinite;
+    }
+    .okscrm-outgoing-preview-skeleton span:nth-child(2) { animation-delay: .12s; }
+    .okscrm-outgoing-preview-skeleton span:nth-child(3) { animation-delay: .24s; }
+    @keyframes okscrm-shimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
+    .okscrm-outgoing-preview-loading-meta {
+      margin-top: 14px; display:flex; align-items:center; gap:8px;
+      font-size: 12px; font-weight: 600; color: var(--primary-color,#3390ec);
+    }
+    .okscrm-outgoing-preview-loading-dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      background: #22c55e; box-shadow: 0 0 0 4px rgba(34,197,94,0.12);
+      animation: okscrm-pulse 1.2s ease-in-out infinite;
+      flex: 0 0 auto;
+    }
+    @keyframes okscrm-pulse { 0%,100% { box-shadow: 0 0 0 4px rgba(34,197,94,0.12); opacity:.7; } 50% { box-shadow: 0 0 0 7px rgba(34,197,94,0.08); opacity:1; } }
+    .okscrm-outgoing-preview-loading-text { letter-spacing: .01em; }
+    .okscrm-outgoing-preview-loading-dots { display:inline-flex; gap:4px; margin-left: 2px; }
+    .okscrm-outgoing-preview-loading-dots i {
+      width: 5px; height: 5px; border-radius: 50%; background: currentColor; opacity: .35;
+      animation: okscrm-bounce 1s infinite ease-in-out;
+    }
+    .okscrm-outgoing-preview-loading-dots i:nth-child(2) { animation-delay: .15s; }
+    .okscrm-outgoing-preview-loading-dots i:nth-child(3) { animation-delay: .3s; }
+    @keyframes okscrm-bounce { 0%,80%,100% { transform: translateY(0); opacity:.35; } 40% { transform: translateY(-4px); opacity:1; } }
+    .okscrm-outgoing-preview-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+    .okscrm-outgoing-preview-btn {
+      border: 0; border-radius: 10px; padding: 9px 14px; font: inherit; font-size: 13px;
+      cursor: pointer; transition: transform .06s ease, opacity .15s ease, background .15s ease;
+    }
+    .okscrm-outgoing-preview-btn:active { transform: translateY(1px); }
+    .okscrm-outgoing-preview-btn.cancel { background: rgba(127,127,127,0.10); color: inherit; }
+    .okscrm-outgoing-preview-btn.cancel:hover { background: rgba(127,127,127,0.16); }
+    .okscrm-outgoing-preview-btn.send {
+      background: var(--primary-color,#3390ec); color: #fff; font-weight: 700;
+      box-shadow: 0 6px 16px rgba(var(--primary-color-rgb,51,144,236),0.28);
+    }
+    .okscrm-outgoing-preview-btn.send:hover { filter: brightness(0.98); }
+    .okscrm-outgoing-preview-btn:disabled { opacity: 0.6; cursor: default; box-shadow: none; }
+    .okscrm-outgoing-preview-status {
+      font-size: 12px; color: var(--secondary-text-color,#6b7280); margin-top: 8px;
+      display:flex; align-items:center; gap:8px; min-height: 18px;
+    }
+    .okscrm-outgoing-preview-status.loading { color: var(--primary-color,#3390ec); font-weight: 500; }
+    .okscrm-outgoing-preview-status.loading::before {
+      content: ""; width: 14px; height: 14px; border-radius: 50%;
+      border: 2px solid rgba(var(--primary-color-rgb,51,144,236),0.18);
+      border-top-color: var(--primary-color,#3390ec);
+      animation: okscrm-spin 0.8s linear infinite; flex: 0 0 auto;
+    }
+    @keyframes okscrm-spin { to { transform: rotate(360deg); } }
+    .okscrm-outgoing-preview-status.error { color: #d97706; }
+    .okscrm-outgoing-preview-status.ready { color: #059669; }
     @keyframes okscrm-dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } 100% { content: ""; } }
   `;
   document.head.appendChild(style);
@@ -1152,19 +1275,54 @@ async function showOutgoingPreview(original: string) {
 
   const wrap = document.createElement("div");
   wrap.className = "okscrm-outgoing-preview";
+
+  const head = document.createElement("div");
+  head.className = "okscrm-outgoing-preview-head";
   const title = document.createElement("div");
   title.className = "okscrm-outgoing-preview-title";
-  title.textContent = `Translate before send (${outgoingTranslateLang})`;
+  title.textContent = "Translate before send";
+  const badge = document.createElement("div");
+  badge.className = "okscrm-outgoing-preview-badge";
+  badge.textContent = outgoingTranslateLang.toUpperCase();
+  head.append(title, badge);
+
+  const origLabel = document.createElement("div");
+  origLabel.className = "okscrm-outgoing-preview-label";
+  origLabel.textContent = "Original";
   const orig = document.createElement("div");
   orig.className = "okscrm-outgoing-preview-original";
   orig.textContent = original;
+
+  const trLabel = document.createElement("div");
+  trLabel.className = "okscrm-outgoing-preview-label";
+  trLabel.textContent = "Translation";
+
+  const loadingShell = document.createElement("div");
+  loadingShell.className = "okscrm-outgoing-preview-loading";
+  loadingShell.innerHTML = `
+    <div class="okscrm-outgoing-preview-skeleton">
+      <span style="width:92%"></span>
+      <span style="width:78%"></span>
+      <span style="width:58%"></span>
+    </div>
+    <div class="okscrm-outgoing-preview-loading-meta">
+      <span class="okscrm-outgoing-preview-loading-dot"></span>
+      <span class="okscrm-outgoing-preview-loading-text">Translating your message</span>
+      <span class="okscrm-outgoing-preview-loading-dots"><i></i><i></i><i></i></span>
+    </div>
+  `;
+
   const ta = document.createElement("textarea");
   ta.className = "okscrm-outgoing-preview-text";
-  ta.value = "Translating...";
+  ta.value = "";
+  ta.placeholder = "Translation will appear here...";
   ta.disabled = true;
+  ta.style.display = "none";
+
   const status = document.createElement("div");
   status.className = "okscrm-outgoing-preview-status loading";
-  status.textContent = "Translating";
+  status.textContent = "Getting the best translation...";
+
   const actions = document.createElement("div");
   actions.className = "okscrm-outgoing-preview-actions";
   const cancelBtn = document.createElement("button");
@@ -1177,7 +1335,7 @@ async function showOutgoingPreview(original: string) {
   sendBtn.textContent = "Send translated";
   sendBtn.disabled = true;
   actions.append(cancelBtn, sendBtn);
-  wrap.append(title, orig, ta, status, actions);
+  wrap.append(head, origLabel, orig, trLabel, loadingShell, ta, status, actions);
   (document.body || document.documentElement).appendChild(wrap);
   outgoingPreviewEl = wrap;
   positionOutgoingPreview();
@@ -1209,27 +1367,37 @@ async function showOutgoingPreview(original: string) {
     const translated = result.text;
     if (outgoingPreviewEl !== wrap) return;
     if (!translated) {
+      loadingShell.style.display = "none";
+      ta.style.display = "block";
       ta.disabled = false;
       ta.value = original;
+      ta.placeholder = "Edit message...";
       sendBtn.disabled = false;
-      status.className = "okscrm-outgoing-preview-status";
-      status.textContent = `Translation failed: ${result.error || "Unknown error"}. You can edit or send original.`;
+      sendBtn.textContent = "Send original";
+      status.className = "okscrm-outgoing-preview-status error";
+      status.textContent = `Translation failed: ${result.error || "Unknown error"}`;
       return;
     }
+    loadingShell.style.display = "none";
+    ta.style.display = "block";
     ta.disabled = false;
     ta.value = translated;
     sendBtn.disabled = false;
-    status.className = "okscrm-outgoing-preview-status";
-    status.textContent = "Review/edit translation, then send.";
+    status.className = "okscrm-outgoing-preview-status ready";
+    status.textContent = "Ready - review or edit, then send.";
     ta.focus();
     ta.setSelectionRange(ta.value.length, ta.value.length);
   } catch (e: any) {
     if (outgoingPreviewEl !== wrap) return;
+    loadingShell.style.display = "none";
+    ta.style.display = "block";
     ta.disabled = false;
     ta.value = original;
+    ta.placeholder = "Edit message...";
     sendBtn.disabled = false;
-    status.className = "okscrm-outgoing-preview-status";
-    status.textContent = `Translation error: ${String(e?.message || e || "Unknown error")}. You can edit or send original.`;
+    sendBtn.textContent = "Send original";
+    status.className = "okscrm-outgoing-preview-status error";
+    status.textContent = `Translation error: ${String(e?.message || e || "Unknown error")}`;
   }
 }
 
