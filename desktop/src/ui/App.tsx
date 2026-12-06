@@ -38,7 +38,7 @@ import { createClient } from "../lib/auth-client";
 type Role = "OWNER" | "AGENT";
 type User = { id: string; name: string; role: Role; orgId: string };
 type Account = { _id: string; label: string; phoneNumber?: string; status?: string; assignedAgentId?: string | null; telegramUsername?: string; telegramName?: string; profilePhoto?: string; telegramUserId?: string; duplicateOf?: { _id: string; label: string; telegramUsername?: string } | null };
-type Lead = { _id: string; telegramUserId?: string; clientName: string; telegramUsername: string; phoneNumber: string; claimedByAgentName: string; leadStage: string; budget: string; preferredLocation: string; propertyType: string; notes: string; isArchived: boolean; updatedAt: string };
+type Lead = { _id: string; telegramUserId?: string; clientName: string; telegramUsername: string; phoneNumber: string; claimedByAgentName: string; leadStage: string; preferredLocation: string; chosenId?: string; notes: string; isArchived: boolean; updatedAt: string };
 type Agent = { id: string; name: string; username?: string; isActive: boolean };
 type DashboardStats = { byAgent: { _id: string; agentName: string; count: number }[]; byStage: { _id: string; count: number }[]; duplicates: any[] };
 
@@ -1486,32 +1486,22 @@ function AgentWorkspace(props: {
                         </select>
                       </label>
                       <label className="tg-field">
-                        <span>Budget</span>
-                        <input
-                          value={selectedLead.budget ?? ""}
-                          onChange={(e) => setSelectedLead({ ...selectedLead, budget: e.target.value })}
-                          onBlur={(e) => { updateLead("budget", e.target.value); triggerSavedFeedback(); }}
-                          placeholder="e.g. 8,000,000 ETB"
-                        />
-                      </label>
-                      <label className="tg-field">
-                        <span>Preferred location</span>
+                        <span>Location</span>
                         <input
                           value={selectedLead.preferredLocation ?? ""}
                           onChange={(e) => setSelectedLead({ ...selectedLead, preferredLocation: e.target.value })}
                           onBlur={(e) => { updateLead("preferredLocation", e.target.value); triggerSavedFeedback(); }}
-                          placeholder="e.g. Bole, Addis Ababa"
+                          placeholder="Enter location"
                         />
                       </label>
                       <label className="tg-field">
-                        <span>Property type</span>
-                        <select
-                          value={selectedLead.propertyType ?? ""}
-                          onChange={(e) => { updateLead("propertyType", e.target.value); triggerSavedFeedback(); }}
-                        >
-                          <option value="">Choose type</option>
-                          {["Apartment", "Villa", "Commercial", "Land"].map((v) => <option key={v}>{v}</option>)}
-                        </select>
+                        <span>Chosen ID</span>
+                        <input
+                          value={selectedLead.chosenId ?? ""}
+                          onChange={(e) => setSelectedLead({ ...selectedLead, chosenId: e.target.value })}
+                          onBlur={(e) => { updateLead("chosenId", e.target.value); triggerSavedFeedback(); }}
+                          placeholder="Enter chosen ID"
+                        />
                       </label>
                       <label className="tg-field">
                         <span>Notes</span>

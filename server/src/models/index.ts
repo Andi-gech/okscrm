@@ -62,6 +62,7 @@ const leadSchema = new Schema({
   budget: { type: String, default: "" },
   preferredLocation: { type: String, default: "" },
   propertyType: { type: String, default: "" },
+  chosenId: { type: String, default: "" },
   leadStage: { type: String, enum: ["NEW", "CONTACTED", "VIEWING", "NEGOTIATING", "CLOSED", "LOST"], default: "NEW" },
   notes: { type: String, default: "", maxlength: 10000 }
 }, { timestamps: true });

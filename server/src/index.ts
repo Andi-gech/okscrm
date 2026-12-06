@@ -506,6 +506,7 @@ app.patch("/api/leads/:id", { preHandler: authenticate }, async (request: any, r
     budget: z.string().max(100).optional(),
     preferredLocation: z.string().max(160).optional(),
     propertyType: z.string().max(80).optional(),
+    chosenId: z.string().max(160).optional(),
     leadStage: z.enum(["NEW", "CONTACTED", "VIEWING", "NEGOTIATING", "CLOSED", "LOST"]).optional(),
     notes: z.string().max(10000).optional(),
     isArchived: z.boolean().optional()
