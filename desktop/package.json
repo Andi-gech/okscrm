@@ -1,6 +1,6 @@
 {
   "name": "@okscrm/desktop",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "OKSCRM desktop CRM for real-estate teams working through Telegram",
@@ -14,7 +14,8 @@
     "dist:win": "electron-vite build && electron-builder --win",
     "dist:msi": "electron-vite build && electron-builder --win msi",
     "dist:nsis": "electron-vite build && electron-builder --win nsis",
-    "dist:dir": "electron-vite build && electron-builder --win --dir"
+    "dist:dir": "electron-vite build && electron-builder --win --dir",
+    "dist:publish": "electron-vite build && electron-builder --win nsis --publish always"
   },
   "devDependencies": {
     "@fontsource-variable/geist": "^5.3.0",
@@ -53,6 +54,13 @@
       "build/icon.png",
       "package.json"
     ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "Andi-gech",
+        "repo": "okscrm"
+      }
+    ],
     "win": {
       "target": [
         {
@@ -78,5 +86,7 @@
       "shortcutName": "OKSCRM"
     }
   },
-  "dependencies": {}
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  }
 }

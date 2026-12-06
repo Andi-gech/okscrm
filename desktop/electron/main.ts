@@ -1,15 +1,21 @@
-﻿import { app, BrowserWindow, WebContentsView, ipcMain, nativeImage, Notification, Tray, Menu, protocol, session, shell, webContents } from "electron";
+import { app, BrowserWindow, WebContentsView, ipcMain, nativeImage, Notification, Tray, Menu, protocol, session, shell, webContents } from "electron";
+import electronUpdater from "electron-updater";
 import { readFile as readFileAsync } from "node:fs/promises";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 
+const { autoUpdater } = electronUpdater;
+
 type Account = { _id: string; label: string; phoneNumber?: string; proxyUrl?: string; status?: string };
+type SavedAuthSession = { server: string; token: string; user: { id: string; name: string; role: string; orgId: string } };
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let accounts: Account[] = [];
 let activeId: string | null = null;
+let authLoggedIn = false;
 
 const ACCOUNTS_CACHE = () => join(app.getPath("userData"), "telegram-accounts-cache.json");
+const AUTH_SESSION_FILE = () => join(app.getPath("userData"), "okscrm-auth.json");
 function readCachedAccounts(): Account[] {
   try {
     const parsed = JSON.parse(readFileSync(ACCOUNTS_CACHE(), "utf8"));
@@ -18,6 +24,102 @@ function readCachedAccounts(): Account[] {
 }
 function writeCachedAccounts(next: Account[]) {
   try { writeFileSync(ACCOUNTS_CACHE(), JSON.stringify(next), "utf8"); } catch {}
+}
+function readSavedAuth(): SavedAuthSession | null {
+  try {
+    const parsed = JSON.parse(readFileSync(AUTH_SESSION_FILE(), "utf8"));
+    if (parsed?.token && parsed?.user?.id && parsed?.server) return parsed;
+  } catch {}
+  return null;
+}
+function writeSavedAuth(next: SavedAuthSession | null) {
+  try {
+    if (!next) rmSync(AUTH_SESSION_FILE(), { force: true });
+    else writeFileSync(AUTH_SESSION_FILE(), JSON.stringify(next), "utf8");
+  } catch {}
+}
+function flushSessionStorage(ses: Electron.Session | undefined | null) {
+  if (!ses) return;
+  try { ses.flushStorageData(); } catch {}
+  try { void ses.cookies.flushStore().catch(() => {}); } catch {}
+}
+function flushAllSessions() {
+  flushSessionStorage(session.defaultSession);
+  for (const view of views.values()) {
+    if (!view.webContents.isDestroyed()) flushSessionStorage(view.webContents.session);
+  }
+}
+
+type UpdateStatus = {
+  state: "idle" | "checking" | "available" | "downloading" | "downloaded" | "up-to-date" | "error";
+  version?: string;
+  percent?: number;
+  message?: string;
+};
+let currentUpdateStatus: UpdateStatus = { state: "idle" };
+let manualUpdateCheck = false;
+let updaterInitialized = false;
+function setUpdateStatus(next: UpdateStatus) {
+  currentUpdateStatus = next;
+  send("app:update-status", next);
+}
+async function checkForAppUpdates(silent = false): Promise<UpdateStatus> {
+  if (!app.isPackaged && !process.env.OKSCRM_UPDATE_URL) {
+    if (!silent) {
+      setUpdateStatus({ state: "up-to-date", version: app.getVersion(), message: "OTA updates run in packaged builds." });
+    }
+    return currentUpdateStatus;
+  }
+  manualUpdateCheck = !silent;
+  try {
+    await autoUpdater.checkForUpdates();
+  } catch (err: any) {
+    if (!silent) {
+      setUpdateStatus({ state: "error", message: String(err?.message || err || "Update check failed") });
+    }
+  }
+  return currentUpdateStatus;
+}
+function setupAutoUpdater() {
+  if (updaterInitialized) return;
+  updaterInitialized = true;
+  if (process.env.OKSCRM_UPDATE_URL) {
+    try { autoUpdater.setFeedURL({ provider: "generic", url: process.env.OKSCRM_UPDATE_URL }); } catch {}
+  }
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.on("checking-for-update", () => setUpdateStatus({ state: "checking" }));
+  autoUpdater.on("update-available", (info) => setUpdateStatus({ state: "available", version: info?.version }));
+  autoUpdater.on("update-not-available", (info) => {
+    manualUpdateCheck = false;
+    setUpdateStatus({ state: "up-to-date", version: info?.version || app.getVersion() });
+  });
+  autoUpdater.on("download-progress", (p) => {
+    setUpdateStatus({
+      state: "downloading",
+      version: currentUpdateStatus.version,
+      percent: Math.min(100, Math.max(0, Math.round(p?.percent || 0)))
+    });
+  });
+  autoUpdater.on("update-downloaded", (info) => {
+    manualUpdateCheck = false;
+    setUpdateStatus({ state: "downloaded", version: info?.version, percent: 100 });
+  });
+  app.on("before-quit-for-update" as any, () => {
+    app.isQuitting = true;
+    flushAllSessions();
+  });
+  autoUpdater.on("error", (err) => {
+    const msg = String(err?.message || err || "Update check failed");
+    vlog("[updater:error]", msg);
+    if (manualUpdateCheck) setUpdateStatus({ state: "error", message: msg });
+    else setUpdateStatus({ state: "idle" });
+    manualUpdateCheck = false;
+  });
+  if (app.isPackaged || process.env.OKSCRM_UPDATE_URL) {
+    setTimeout(() => { void checkForAppUpdates(true); }, 8000);
+    setInterval(() => { void checkForAppUpdates(true); }, 4 * 60 * 60 * 1000);
+  }
 }
 // Activation requested before the account's view finished being created; applied
 // as soon as the view exists so a click right after adding a session is not lost.
@@ -125,24 +227,29 @@ function send(channel: string, payload: unknown) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
 }
 
+function canShowTelegramViews(): boolean {
+  return Boolean(
+    authLoggedIn &&
+    customBounds &&
+    customBounds.width > 0 &&
+    customBounds.height > 0
+  );
+}
+
 function layoutViews() {
   if (!mainWindow) return;
-  const bounds = mainWindow.getContentBounds();
-  const target = customBounds ?? {
-    x: 246,
-    y: 38,
-    width: Math.max(0, bounds.width - 306),
-    height: Math.max(0, bounds.height - 38)
-  };
+  const target = canShowTelegramViews() ? customBounds! : null;
   for (const [id, view] of views) {
-    if (id === activeId && target.width > 0 && target.height > 0) {
+    if (target && id === activeId) {
       view.setBounds({
         x: Math.max(0, Math.round(target.x)),
         y: Math.max(0, Math.round(target.y)),
         width: Math.max(0, Math.round(target.width)),
         height: Math.max(0, Math.round(target.height))
       });
+      view.setVisible(true);
     } else {
+      view.setVisible(false);
       view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
     }
   }
@@ -395,6 +502,10 @@ function publishIdentity(accountId: string, info: any) {
   identitySignatures.set(accountId, signature);
   identities.set(accountId, payload);
   vlog(`[identity] ${accountId} ${payload.status} name="${payload.telegramName}" user="${payload.telegramUsername}" photo=${payload.profilePhoto ? "yes" : "no"}`);
+  if (payload.status === "ONLINE") {
+    const view = views.get(accountId);
+    if (view && !view.webContents.isDestroyed()) flushSessionStorage(view.webContents.session);
+  }
   send("tg:identity", payload);
 }
 
@@ -409,6 +520,7 @@ function destroyTelegramView(accountId: string) {
   if (pendingActiveId === accountId) pendingActiveId = null;
   const view = views.get(accountId);
   if (view) {
+    try { flushSessionStorage(view.webContents.session); } catch {}
     try { mainWindow?.contentView.removeChildView(view); } catch {}
     try { view.webContents.close(); } catch {}
     views.delete(accountId);
@@ -551,6 +663,7 @@ async function createTelegramView(account: Account) {
   });
   view.webContents.on("did-finish-load", () => {
     vlog("[tg:did-finish-load]", account._id);
+    flushSessionStorage(ses);
     send("tg:account-loaded", account._id);
     startIdentityWatch(view, account._id);
     try { view.webContents.send("tg:translation-settings", translationSettings); } catch {}
@@ -570,6 +683,8 @@ async function createTelegramView(account: Account) {
     if (msg.includes("[okscrm-tg]") || level >= 2) vlog(`[telegram:${level}] ${msg} (${sourceId}:${line})`);
   });
   view.webContents.on("render-process-gone", (_event, details) => send("app:error", `Telegram tab stopped: ${details.reason}`));
+  view.setVisible(false);
+  view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
   mainWindow?.contentView.addChildView(view);
   views.set(account._id, view);
   if (pendingActiveId === account._id) {
@@ -616,7 +731,7 @@ async function setAccounts(next: Account[]) {
     if (!keep.has(id)) disabledSessions.delete(id);
   }
   accounts = next;
-  if (next.length) writeCachedAccounts(next);
+  writeCachedAccounts(next);
   if (!accounts.length) customBounds = null;
   for (const account of accounts) {
     if (disabledSessions.has(account._id)) continue;
@@ -698,6 +813,7 @@ function createWindow() {
   mainWindow.on("maximize", () => { layoutViews(); send("window:state", { maximized: true }); });
   mainWindow.on("unmaximize", () => { layoutViews(); send("window:state", { maximized: false }); });
   mainWindow.on("focus", () => {
+    if (!canShowTelegramViews()) return;
     const active = activeId ? views.get(activeId) : null;
     if (active && !active.webContents.isDestroyed()) active.webContents.focus();
   });
@@ -726,10 +842,14 @@ function createWindow() {
   });
   if (!app.isPackaged) mainWindow.webContents.openDevTools({ mode: "detach" });
 
-  // Restore last known Telegram accounts immediately so sessions open without waiting for the server.
-  const cachedAccounts = readCachedAccounts();
-  if (cachedAccounts.length) {
-    void setAccounts(cachedAccounts);
+  // Restore last known Telegram accounts only when an AGENT auth session exists;
+  // views remain hidden until the workspace mounts and reports valid bounds.
+  const savedAuth = readSavedAuth();
+  if (savedAuth?.token && savedAuth?.user?.role === "AGENT") {
+    const cachedAccounts = readCachedAccounts();
+    if (cachedAccounts.length) {
+      void setAccounts(cachedAccounts);
+    }
   }
 
   if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
@@ -743,6 +863,7 @@ function createWindow() {
   tray.setToolTip("OKSCRM is running");
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: "Open OKSCRM", click: () => showWindow() },
+    { label: "Check for updates", click: () => { showWindow(); void checkForAppUpdates(false); } },
     { label: "Mute notifications", type: "checkbox", checked: muted, click: item => { muted = item.checked; send("notifications:muted", muted); } },
     { type: "separator" },
     { label: "Quit", click: () => { app.isQuitting = true; app.quit(); } }
@@ -763,11 +884,41 @@ if (!hasSingleInstanceLock) {
   app.whenReady().then(() => {
     registerAppProtocol();
     createWindow();
+    setupAutoUpdater();
   });
   app.on("activate", () => showWindow());
-  app.on("before-quit", () => { app.isQuitting = true; });
+  app.on("before-quit", () => {
+    app.isQuitting = true;
+    flushAllSessions();
+  });
 }
 
+ipcMain.handle("auth:get-session", (event) => {
+  requireMain(event);
+  return readSavedAuth();
+});
+ipcMain.handle("auth:save-session", (event, next: SavedAuthSession | null) => {
+  requireMain(event);
+  writeSavedAuth(next && next.token && next.user?.id && next.server ? next : null);
+  flushSessionStorage(session.defaultSession);
+  return true;
+});
+ipcMain.handle("auth:clear-session", (event) => {
+  requireMain(event);
+  authLoggedIn = false;
+  customBounds = null;
+  writeSavedAuth(null);
+  layoutViews();
+  flushSessionStorage(session.defaultSession);
+  return true;
+});
+ipcMain.handle("auth:set-state", (event, loggedIn: boolean) => {
+  requireMain(event);
+  authLoggedIn = Boolean(loggedIn);
+  if (!authLoggedIn) customBounds = null;
+  layoutViews();
+  return authLoggedIn;
+});
 ipcMain.handle("tg:set-accounts", async (event, list: Account[]) => {
   requireMain(event);
   vlog(`[tg:set-accounts] received ${Array.isArray(list) ? list.length : "invalid"} accounts`);
@@ -995,6 +1146,17 @@ ipcMain.on("crm:notify", (event, payload: any) => {
 });
 ipcMain.handle("tg:get-active", (event) => { requireMain(event); return activeId; });
 ipcMain.handle("app:show", (event) => { requireMain(event); return showWindow(); });
+ipcMain.handle("app:get-version", (event) => { requireMain(event); return app.getVersion(); });
+ipcMain.handle("app:get-update-status", (event) => { requireMain(event); return currentUpdateStatus; });
+ipcMain.handle("app:check-update", (event) => { requireMain(event); return checkForAppUpdates(false); });
+ipcMain.handle("app:install-update", (event) => {
+  requireMain(event);
+  if (currentUpdateStatus.state !== "downloaded") return false;
+  app.isQuitting = true;
+  flushAllSessions();
+  autoUpdater.quitAndInstall(false, true);
+  return true;
+});
 ipcMain.handle("window:minimize", (event) => { requireMain(event); mainWindow?.minimize(); });
 ipcMain.handle("window:maximize", (event) => {
   requireMain(event);

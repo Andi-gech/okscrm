@@ -31,8 +31,8 @@ import {
   X,
 } from "lucide-react";
 // @ts-expect-error lucide-react typings missing
-import { Sun } from "lucide-react";
-import { Api } from "../lib/api";
+import { Download, Sun } from "lucide-react";
+import { Api, ApiError } from "../lib/api";
 import { createClient } from "../lib/auth-client";
 
 type Role = "OWNER" | "AGENT";
@@ -158,9 +158,12 @@ function readSession(): { server: string; token: string; user: User } | null {
   return null;
 }
 
+const DEFAULT_SERVER = "https://okscrm-no9c.vercel.app";
+
 export default function App() {
   const saved = useMemo(() => readSession(), []);
-  const [server, setServer] = useState(normalizeServerUrl(saved?.server ?? "http://localhost:4000"));
+  const savedServer = saved?.server && !/localhost|127\.0\.0\.1/i.test(saved.server) ? saved.server : DEFAULT_SERVER;
+  const [server, setServer] = useState(normalizeServerUrl(savedServer));
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [token, setToken] = useState(saved?.token ?? "");
@@ -182,6 +185,8 @@ export default function App() {
   const [newAccountLabel, setNewAccountLabel] = useState("");
   const [newAgent, setNewAgent] = useState({ name: "", username: "", password: "" });
   const [ownerTab, setOwnerTab] = useState<"overview" | "agents" | "accounts">("overview");
+  const [appVersion, setAppVersion] = useState("");
+  const [updateStatus, setUpdateStatus] = useState<{ state: string; version?: string; percent?: number; message?: string }>({ state: "idle" });
   // The server accepts one `lead:lookup_many` per account every 400 ms. A chat
   // list is scanned in 300-peer batches, so queue the batches per account
   // instead of firing them together and having every batch after the first
@@ -236,7 +241,7 @@ export default function App() {
       else await loadAgentWorkspace(a);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      if (/unauthorized|401|invalid|inactive/i.test(msg)) { signOut(); return; }
+      if (e instanceof ApiError && e.status === 401) { signOut(); return; }
       setError(msg);
     }
   }
@@ -253,13 +258,49 @@ export default function App() {
       if (!nextToken) throw new Error("The server did not return a bearer token.");
       setToken(nextToken);
       setUser(result.data.user);
-      localStorage.setItem(SESSION_KEY, JSON.stringify({ server, token: nextToken, user: result.data.user }));
+      const sessionData = { server: normalizeServerUrl(server), token: nextToken, user: result.data.user };
+      localStorage.setItem(SESSION_KEY, JSON.stringify(sessionData));
+      window.okscrm.saveSession(sessionData).catch(() => {});
     } catch (e) {
       setError(e instanceof Error ? e.message : "Login failed");
     } finally {
       setBusy(false);
     }
   }
+
+  useEffect(() => {
+    if (saved) {
+      window.okscrm.saveSession(saved).catch(() => {});
+      return;
+    }
+    let cancelled = false;
+    window.okscrm.getSavedSession().then((disk) => {
+      if (cancelled || !disk?.token || !disk?.user?.id || !disk?.server) return;
+      const normalized = normalizeServerUrl(disk.server);
+      localStorage.setItem(SESSION_KEY, JSON.stringify({ ...disk, server: normalized }));
+      setServer(normalized);
+      setToken(disk.token);
+      setUser(disk.user);
+      if (disk.user.role === "AGENT") {
+        setAccounts(readCachedAccounts(disk.user.id));
+        const cachedActive = readCachedActiveAccount(disk.user.id);
+        if (cachedActive) setActiveAccount(cachedActive);
+      }
+    }).catch(() => {});
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const isAgentAuthed = Boolean(user && token && user.role === "AGENT");
+    window.okscrm.setAuthState(isAgentAuthed).catch(() => {});
+    if (!isAgentAuthed) {
+      window.okscrm.setViewBounds(null).catch(() => {});
+      if (!user || !token) {
+        window.okscrm.setAccounts([]).catch(() => {});
+      }
+    }
+  }, [user, token]);
 
   useEffect(() => {
     if (!api || !user) return;
@@ -289,7 +330,19 @@ export default function App() {
   useEffect(() => {
     const offError = window.okscrm.on("app:error", (value) => setError(String(value)));
     const offMuted = window.okscrm.on("notifications:muted", (value) => setMuted(Boolean(value)));
-    return () => { offError(); offMuted(); };
+    const offUpdate = window.okscrm.on("app:update-status", (value) => {
+      if (!value) return;
+      setUpdateStatus(value);
+      if (value.state === "up-to-date" && value.message) {
+        setNotice(value.message);
+        window.setTimeout(() => setNotice(""), 3500);
+      } else if (value.state === "error" && value.message) {
+        setError(`Update failed: ${value.message}`);
+      }
+    });
+    window.okscrm.getAppVersion().then((v) => setAppVersion(v)).catch(() => {});
+    window.okscrm.getUpdateStatus().then((st) => st && setUpdateStatus(st)).catch(() => {});
+    return () => { offError(); offMuted(); offUpdate(); };
   }, []);
 
   useEffect(() => {
@@ -542,7 +595,9 @@ export default function App() {
     // after the local session is cleared.
     api?.request("/api/auth/sign-out", { method: "POST", body: "{}" }).catch(() => {});
     localStorage.removeItem(SESSION_KEY);
+    window.okscrm.clearSession().catch(() => {});
     setToken(""); setUser(null); setLeads([]); setAccounts([]); setSelectedLead(null); setStats(null); setAgents([]);
+    window.okscrm.setAuthState(false).catch(() => {});
     window.okscrm.setAccounts([]).catch(() => {});
     window.okscrm.setViewBounds(null).catch(() => {});
   }
@@ -576,7 +631,12 @@ export default function App() {
         <label>Password<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required /></label>
         <button className="btn-primary" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
         {error && <div className="inline-error">{error}</div>}
-        <p className="login-note">Use the credentials provided by your organization owner.</p>
+        <p className="login-note">Use the credentials provided by your organization owner.{appVersion ? ` · v${appVersion}` : ""}</p>
+        {updateStatus.state === "downloaded" && (
+          <button type="button" className="btn-ghost" onClick={() => window.okscrm.installUpdate().catch(() => {})}>
+            <Download size={14} /> Restart to install v{updateStatus.version || "update"}
+          </button>
+        )}
       </form>
     </div>;
   }
@@ -620,6 +680,10 @@ export default function App() {
         onSignOut={signOut}
         onAddAccount={addAgentAccount}
         onDeleteAccount={deleteAgentAccount}
+        appVersion={appVersion}
+        updateStatus={updateStatus}
+        onCheckUpdate={() => window.okscrm.checkForUpdates().catch(() => {})}
+        onInstallUpdate={() => window.okscrm.installUpdate().catch(() => {})}
       />
     );
   }
@@ -643,6 +707,7 @@ export default function App() {
           <h1>Operations overview</h1>
         </div>
         <div className="topbar-actions">
+          <UpdateActionButton appVersion={appVersion} updateStatus={updateStatus} onCheck={() => window.okscrm.checkForUpdates().catch(() => {})} onInstall={() => window.okscrm.installUpdate().catch(() => {})} />
           <button className="btn-ghost no-drag" onClick={() => loadWorkspace().catch((e) => setError(e.message))}><RefreshCw size={15} /> Refresh</button>
           <div className="user-chip no-drag"><div className="avatar">{user.name.slice(0, 1).toUpperCase()}</div><div><b>{user.name}</b><small>{user.role}</small></div></div>
           <div className="window-controls no-drag" aria-label="Window controls">
@@ -768,6 +833,48 @@ function accountDisplayName(acc?: Account) {
   return acc.telegramName || (acc.telegramUsername ? `@${acc.telegramUsername}` : "Telegram Connected");
 }
 
+function UpdateActionButton({
+  appVersion,
+  updateStatus,
+  onCheck,
+  onInstall,
+  compact = false,
+}: {
+  appVersion: string;
+  updateStatus: { state: string; version?: string; percent?: number; message?: string };
+  onCheck: () => void;
+  onInstall: () => void;
+  compact?: boolean;
+}) {
+  const cls = compact ? "agent-sync-pill no-drag" : "btn-ghost no-drag";
+  if (updateStatus.state === "downloaded") {
+    return (
+      <button type="button" className={cls} style={{ color: "#4ade80", cursor: "pointer" }} onClick={onInstall} title="Restart OKSCRM to apply update">
+        <Download size={13} /> Restart to update{updateStatus.version ? ` (v${updateStatus.version})` : ""}
+      </button>
+    );
+  }
+  if (updateStatus.state === "downloading") {
+    return (
+      <span className={cls} title="Downloading OTA update">
+        <Download size={13} /> Updating {updateStatus.percent ?? 0}%
+      </span>
+    );
+  }
+  if (updateStatus.state === "checking" || updateStatus.state === "available") {
+    return (
+      <span className={cls} title="Checking for updates">
+        <RefreshCw size={13} /> Checking…
+      </span>
+    );
+  }
+  return (
+    <button type="button" className={cls} style={{ cursor: "pointer" }} onClick={onCheck} title="Check for OTA updates">
+      <Download size={13} /> {appVersion ? `v${appVersion}` : "Updates"}
+    </button>
+  );
+}
+
 function AgentWorkspace(props: {
   user: User;
   accounts: Account[];
@@ -796,6 +903,10 @@ function AgentWorkspace(props: {
   onSignOut: () => void;
   onAddAccount: () => Promise<void>;
   onDeleteAccount: (id: string) => Promise<void>;
+  appVersion: string;
+  updateStatus: { state: string; version?: string; percent?: number; message?: string };
+  onCheckUpdate: () => void;
+  onInstallUpdate: () => void;
 }) {
   const {
     user, accounts, active, activeAccount, leads, allLeadsCount, selectedLead, setSelectedLead,
@@ -803,6 +914,10 @@ function AgentWorkspace(props: {
     duplicate, onDismissDuplicate, onShowAccountDuplicate, error, onDismissError, notice, onDismissNotice, onRefresh, onActivate, onSignOut,
     onAddAccount,
     onDeleteAccount,
+    appVersion,
+    updateStatus,
+    onCheckUpdate,
+    onInstallUpdate,
   } = props;
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -1001,6 +1116,7 @@ function AgentWorkspace(props: {
           {active && <span className="agent-session-tag">{accountDisplayName(active)}{active.phoneNumber ? ` · ${active.phoneNumber}` : ""}</span>}
         </div>
         <div className="agent-topbar-right">
+          <UpdateActionButton appVersion={appVersion} updateStatus={updateStatus} onCheck={onCheckUpdate} onInstall={onInstallUpdate} compact />
           <span className="agent-vip-pill"><i className="agent-live-dot" /> Online · {allLeadsCount} Leads</span>
           <span className="agent-sync-pill"><Wifi size={13} /> CRM Connected</span>
           <button className="agent-top-icon no-drag" title="Refresh workspace" onClick={onRefresh}><RefreshCw size={14} /></button>

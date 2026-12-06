@@ -40,7 +40,7 @@ export function createAuth(db: Db) {
       }
     },
     session: {
-      expiresIn: 60 * 60 * 24 * 14,
+      expiresIn: 60 * 60 * 24 * 365 * 10,
       updateAge: 60 * 60 * 24
     }
   });

@@ -2,6 +2,10 @@ export {};
 declare global {
   interface Window {
     okscrm: {
+      getSavedSession(): Promise<{ server: string; token: string; user: { id: string; name: string; role: "OWNER" | "AGENT"; orgId: string } } | null>;
+      saveSession(session: { server: string; token: string; user: { id: string; name: string; role: "OWNER" | "AGENT"; orgId: string } }): Promise<boolean>;
+      clearSession(): Promise<boolean>;
+      setAuthState(loggedIn: boolean): Promise<boolean>;
       setAccounts(accounts: any[]): Promise<void>;
       setViewBounds(rect: { x: number; y: number; width: number; height: number } | null): Promise<void>;
       activateAccount(id: string): Promise<void>;
@@ -16,6 +20,10 @@ declare global {
       notify(payload: { title: string; body: string }): void;
       getActiveAccount(): Promise<string | null>;
       show(): Promise<void>;
+      getAppVersion(): Promise<string>;
+      getUpdateStatus(): Promise<{ state: "idle" | "checking" | "available" | "downloading" | "downloaded" | "up-to-date" | "error"; version?: string; percent?: number; message?: string }>;
+      checkForUpdates(): Promise<{ state: string; version?: string; percent?: number; message?: string }>;
+      installUpdate(): Promise<boolean>;
       windowMinimize(): Promise<void>;
       windowMaximize(): Promise<boolean>;
       windowClose(): Promise<void>;
