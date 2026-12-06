@@ -987,17 +987,13 @@ type TranslateResult = { text: string; error?: string };
 async function doTranslateOnce(text: string, targetLang: string): Promise<TranslateResult> {
   const q = encodeURIComponent(text);
   const tl = encodeURIComponent(targetLang);
-  const endpoints = [
-    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${q}`,
-    `https://translate.google.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${q}`,
-    `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${tl}&q=${q}`,
-  ];
-  let lastError = "";
-  for (let i = 0; i < endpoints.length; i++) {
+  const errors: string[] = [];
+
+  const tryJsonEndpoint = async (name: string, url: string, pick: (data: any) => string) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10000);
     try {
-      const res = await fetch(endpoints[i], {
+      const res = await fetch(url, {
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
           "Accept": "application/json,text/plain,*/*"
@@ -1006,28 +1002,57 @@ async function doTranslateOnce(text: string, targetLang: string): Promise<Transl
       });
       const body = await res.text();
       if (!res.ok) {
-        const detail = body ? body.slice(0, 180).replace(/\s+/g, " ").trim() : "";
-        lastError = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}${detail ? `: ${detail}` : ""}`;
-        await delay(250);
-        continue;
+        const detail = body ? body.slice(0, 160).replace(/\s+/g, " ").trim() : "";
+        errors.push(`${name}: HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}${detail ? `: ${detail}` : ""}`);
+        return "";
       }
       if (!body || body.trim().startsWith("<")) {
-        lastError = "Translation service returned a non-JSON response";
-        await delay(250);
-        continue;
+        errors.push(`${name}: non-JSON response`);
+        return "";
       }
       let data: any;
       try { data = JSON.parse(body); } catch { data = body; }
-      const translated = extractTranslatedText(data).trim();
-      if (translated) return { text: translated };
-      lastError = "Translation service returned an empty result";
+      const translated = String(pick(data) || "").trim();
+      if (translated) return translated;
+      errors.push(`${name}: empty result`);
+      return "";
     } catch (e: any) {
-      lastError = String(e?.message || e);
+      errors.push(`${name}: ${String(e?.message || e)}`);
+      return "";
     } finally {
       clearTimeout(timer);
     }
+  };
+
+  // 1) Google (direct)
+  const googleEndpoints = [
+    ["Google", `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${q}`],
+    ["Google", `https://translate.google.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${q}`],
+    ["Google", `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${tl}&q=${q}`],
+  ] as const;
+  for (const [name, url] of googleEndpoints) {
+    const translated = await tryJsonEndpoint(name, url, extractTranslatedText);
+    if (translated) return { text: translated };
+    await delay(150);
   }
-  const error = lastError || "Translation failed";
+
+  // 2) MyMemory (free, no key) fallback
+  const myMemoryUrl = `https://api.mymemory.translated.net/get?q=${q}&langpair=${encodeURIComponent(`autodetect|${targetLang}`)}`;
+  const myMemory = await tryJsonEndpoint("MyMemory", myMemoryUrl, (data: any) => {
+    const text = String(data?.responseData?.translatedText || "").trim();
+    if (!text) return "";
+    // MyMemory sometimes returns quota/error messages as the "translation".
+    if (/MYMEMORY WARNING|QUERY LENGTH LIMIT|PLEASE SELECT TWO DISTINCT LANGUAGES|INVALID TARGET LANGUAGE/i.test(text)) return "";
+    return text;
+  });
+  if (myMemory) return { text: myMemory };
+
+  // 3) Lingva public instance fallback (Google-backed frontend, but different endpoint)
+  const lingvaUrl = `https://lingva.ml/api/v1/auto/${tl}/${q}`;
+  const lingva = await tryJsonEndpoint("Lingva", lingvaUrl, (data: any) => String(data?.translation || "").trim());
+  if (lingva) return { text: lingva };
+
+  const error = errors.filter(Boolean).slice(-3).join(" | ") || "Translation failed";
   console.log("[tg:translate] failed", targetLang, error, "text:", text.slice(0, 40));
   return { text: "", error };
 }
