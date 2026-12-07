@@ -40,7 +40,8 @@ export function createAuth(db: Db) {
       }
     },
     session: {
-      expiresIn: 60 * 60 * 24 * 365 * 10,
+      // Browsers (and better-call) reject cookie Max-Age > 400 days.
+      expiresIn: 60 * 60 * 24 * 400,
       updateAge: 60 * 60 * 24
     }
   });

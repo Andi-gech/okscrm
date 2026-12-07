@@ -1,0 +1,140 @@
+OKSCRM - WHAT THE OWNER CAN DO
+==============================
+
+The owner is the top-level account of one organization. The owner manages the
+team and the Telegram account profiles, and can see everything that happens in
+the organization's lead pipeline. Owners do not work in Telegram themselves.
+
+The desktop app gives the owner three tabs: Overview, Agents and Telegram
+Accounts.
+
+
+1. OVERVIEW (dashboard, read-only)
+----------------------------------
+- Active leads: total number of non-archived leads in the organization.
+- Agents: number of agents in the organization.
+- Telegram accounts: number of Telegram account profiles.
+- Duplicate alerts: number of duplicate warnings recorded.
+- Leads by stage: a bar chart of NEW, CONTACTED, VIEWING, NEGOTIATING, CLOSED
+  and LOST leads.
+- Agent performance: number of leads claimed by each agent, highest first.
+- Recent duplicate alerts: the latest duplicate warnings, including:
+    * TAKEN  - the client was already claimed by another agent.
+    * DUP    - the same agent already contacted this client from another
+               Telegram account.
+    * ACCOUNT - the same Telegram login was used by more than one agent.
+- Recent leads: the eight most recently updated leads with client name, the
+  agent who claimed it (or "Unclaimed") and the current stage.
+
+Owners see leads from the whole organization. Agents only see leads they
+claimed themselves.
+
+The current desktop Overview is a summary. It does not have a lead detail
+screen, a lead editor, or a full lead table.
+
+
+2. AGENTS (team management)
+---------------------------
+- Create an agent account: full name, username and a temporary password of at
+  least 12 characters. Usernames are 3-32 letters, numbers, dots or
+  underscores, and must be unique.
+- See every agent with their name, username and status (Active / Suspended).
+- Suspend an agent: the agent can no longer use the app, and all of that
+  agent's login sessions are deleted immediately (they are signed out).
+- Activate a suspended agent again so they can log in.
+- A suspended agent's claimed leads stay in the database; suspension does not
+  release or reassign them.
+- Suspending an agent does not automatically unassign the Telegram accounts
+  that were assigned to them. Those accounts remain in the organization and
+  can be reassigned to another active agent.
+- The owner cannot change an agent's password, delete an agent, or edit an
+  agent's profile from the desktop app.
+
+
+3. TELEGRAM ACCOUNTS (profiles and assignment)
+----------------------------------------------
+- Add a Telegram account profile with a label (for example "Sales Line 1").
+- Optionally store a phone number and a proxy (http, https or socks5) through
+  the API. The desktop form currently asks only for the label.
+- See each profile's label, phone number and connection status, plus the
+  Telegram name, @username and profile photo once an agent has signed in.
+- Assign a profile to an active agent, or leave it Unassigned.
+- Reassign a profile to a different active agent at any time.
+- Only active agents appear in the assignment list; a suspended agent cannot
+  receive a new account.
+- The owner never opens or signs in to a Telegram session from the owner
+  workspace. The agent assigned to the profile signs in to Telegram on their
+  own computer. The owner creates the profile and the assignment; the agent
+  connects it.
+- Creating a profile does not connect it. Until an agent signs in, the profile
+  shows "No phone detected yet" / OFFLINE.
+- The owner cannot delete a Telegram account profile from the desktop app, and
+  cannot start/stop an agent's Telegram session.
+- Several profiles can belong to the same agent. Each is a separate Telegram
+  login and appears as its own session card in the agent's workspace.
+
+
+4. LEADS AND DUPLICATE PROTECTION (what the owner can see and do)
+-----------------------------------------------------------------
+- View all organization leads in the Overview (recent activity) and through
+  the owner statistics.
+- See which agent claimed each lead and in which stage it is.
+- See duplicate alerts so the same client is not worked by two agents.
+- At the API level, the owner has full organization-wide lead access:
+    * GET /api/leads returns every lead in the organization, including all
+      stages and optionally archived leads.
+    * PATCH /api/leads/:id can update any lead in the organization: client
+      name, phone number, Telegram username, budget, preferred location,
+      property type, chosen property ID, lead stage, notes, and archive state.
+  This is available to the owner account but is not exposed as an editing
+  screen in the current desktop UI. Agents can only update leads they claimed.
+- Owners do not auto-claim leads while browsing chats, because the owner does
+  not open Telegram sessions.
+
+
+5. DUPLICATE RULES THE OWNER SEES
+---------------------------------
+- A lead is matched by Telegram numeric user ID, @username or phone number.
+- TAKEN means another agent already owns the client, so the chat is marked and
+  the lead is not claimed again.
+- DUP means the same agent has already contacted this client through a
+  different Telegram account. A red duplicate heart is shown.
+- Hovering the red heart shows who claimed the client and through which
+  Telegram account(s).
+- ACCOUNT alerts mean the same Telegram login was used by multiple agents.
+- Duplicate alerts are recorded for the owner's dashboard; the desktop app
+  currently displays them but does not let the owner dismiss or resolve them
+  from a dedicated screen.
+
+
+6. ACCOUNT AND ACCESS
+---------------------
+- The owner account belongs to exactly one organization and only sees that
+  organization's agents, accounts, leads and statistics.
+- Owner-only API routes are protected by an owner role check; an agent calling
+  them receives "Owner access required".
+- New organizations can be created through owner registration when the server
+  allows it, or the owner account can be created by the deployment seed
+  script.
+- The owner can check for and install OKSCRM updates from the app, like any
+  other user.
+
+
+7. WHAT THE OWNER CANNOT DO (current version)
+---------------------------------------------
+- Cannot chat in Telegram from the owner workspace.
+- Cannot create, edit, suspend, delete or reassign another owner.
+- Cannot delete agents or reset their passwords from the desktop app.
+- Cannot delete Telegram account profiles from the desktop app.
+- Cannot edit or reassign individual leads from the desktop UI (API only).
+- Cannot dismiss duplicate alerts from a dedicated screen.
+- Cannot see per-agent Telegram conversations or message contents.
+- Cannot change organization-wide settings from the desktop app.
+
+
+SUMMARY
+-------
+The owner runs the team: create agents, suspend or reactivate them, create
+Telegram account profiles, assign them to active agents, and watch the whole
+organization's pipeline, agent performance and duplicate alerts. Agents do the
+Telegram work with the accounts the owner assigns to them.

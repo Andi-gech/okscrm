@@ -370,6 +370,15 @@ function activePeer() {
   return match?.[1] ?? "";
 }
 
+// Client name shown in the open chat header, used in notifications. Falls back
+// to the generic label only when Telegram has not rendered the header yet.
+function openChatTitle() {
+  const el = document.querySelector<HTMLElement>(
+    "#column-center .chat-info .peer-title, #column-center .chat-info .user-title, #column-center .top .peer-title, .chat-info .peer-title, .chat-info .user-title"
+  );
+  return (el?.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80);
+}
+
 type ResolvedPeer = { peerId: string; clientName: string; telegramUsername: string; phoneNumber: string };
 
 // Cache of Telegram Web's own user store so that resolving a chat does not read
@@ -826,6 +835,7 @@ function ensureTranslationObserver() {
 let lastTranslateLog = 0;
 async function translateVisibleMessages() {
   if (!translationActive()) return;
+  if (document.hidden) return;
   // Only ever look at the conversation that is currently open.
   const chatRoot = document.querySelector(".bubbles, .bubbles-inner, #column-center .chat, #column-center, .column-center");
   if (!chatRoot) {
@@ -936,28 +946,24 @@ function scanNewMessages() {
   // Restrict detection to the open conversation, never the whole chat list.
   const chatRoot = document.querySelector(".bubbles, .bubbles-inner, #column-center .chat, #column-center, .column-center");
   if (!chatRoot) return;
-  const messages = Array.from(chatRoot.querySelectorAll("[data-mid], [data-message-id]"));
-  if (!messages.length) return;
+  // Reverse query: grab only the newest bubble instead of walking every message.
+  const bubbles = chatRoot.querySelectorAll("[data-mid], [data-message-id]");
+  if (!bubbles.length) return;
+  const last = bubbles[bubbles.length - 1] as HTMLElement;
+  if (!last) return;
+  const lastId = last.getAttribute("data-mid") || last.getAttribute("data-message-id") || "";
 
+  if (!lastId) return;
   if (!messagesPrimed) {
-    for (const message of messages) {
-      const id = message.getAttribute("data-mid") || message.getAttribute("data-message-id");
-      if (id) seen.add(id);
-    }
     messagesPrimed = true;
+    seen.add(lastId);
     return;
   }
 
-  // Only the last message can be a new arrival. Mark everything else as seen
-  // so scrolling older history into view never produces notifications.
-  const last = messages[messages.length - 1];
-  const lastId = last.getAttribute("data-mid") || last.getAttribute("data-message-id") || "";
-  const isNew = !!lastId && !seen.has(lastId);
-  for (const message of messages) {
-    const id = message.getAttribute("data-mid") || message.getAttribute("data-message-id");
-    if (id) seen.add(id);
-  }
-  if (!lastId) return;
+  // Only the last message can be a new arrival. Mark it as seen so scrolling
+  // older history into view never produces notifications.
+  const isNew = !seen.has(lastId);
+  seen.add(lastId);
   if (seen.size > 5000) { seen.clear(); seen.add(lastId); }
   if (!isNew || lastId === lastNotifiedMessageId) return;
   if (isOutgoingMessage(last) || isDateOrServiceBubble(last)) return;
@@ -971,9 +977,28 @@ function scanNewMessages() {
   // accounts right now instead of only when the chat was opened.
   void reportPeer(true);
   ipcRenderer.send("tg:incoming-message", {
-    accountId, peerId, senderName: "Telegram contact",
+    accountId, peerId, senderName: openChatTitle() || "Telegram contact",
     messagePreview: preview.slice(0, 180), isArchived: false
   });
+  void scanUnreadFromIndexedDb();
+}
+
+let _chatListScanTimer: number | null = null;
+let _messageScanTimer: number | null = null;
+function scheduleChatListScan(delay = 350) {
+  if (_chatListScanTimer) return;
+  _chatListScanTimer = window.setTimeout(() => {
+    _chatListScanTimer = null;
+    scanChatList();
+  }, delay);
+}
+function scheduleMessageScan(delay = 120) {
+  if (_messageScanTimer) return;
+  _messageScanTimer = window.setTimeout(() => {
+    _messageScanTimer = null;
+    void reportPeer();
+    scanNewMessages();
+  }, delay);
 }
 
 function watchDom() {
@@ -981,11 +1006,20 @@ function watchDom() {
   const root = document.body;
   if (!root) return;
   domWatcher = new MutationObserver((mutations) => {
-    void reportPeer();
-    translateAddedNodes(mutations);
-    scheduleTranslationSweep();
-    scanNewMessages();
-    scanChatList();
+    // Scroll/virtualized list updates can emit lots of mutations; keep work throttled.
+    let hasAdded = false;
+    let hasChar = false;
+    for (const m of mutations) {
+      if (m.addedNodes.length) { hasAdded = true; break; }
+      if (m.type === "characterData") hasChar = true;
+    }
+    if (hasAdded || hasChar) {
+      translateAddedNodes(mutations);
+      scheduleTranslationSweep();
+      scheduleMessageScan(120);
+    }
+    // Chat list badges/hearts don't need to react to every tiny mutation.
+    scheduleChatListScan(400);
   });
   domWatcher.observe(root, { childList: true, subtree: true, characterData: true });
 }
@@ -998,16 +1032,18 @@ window.addEventListener("DOMContentLoaded", () => {
   setTimeout(detectIdentity, 2500);
   setTimeout(scanChatList, 1500);
   setTimeout(scanChatList, 4000);
+  setTimeout(() => void scanUnreadFromIndexedDb(), 2000);
 });
-window.addEventListener("hashchange", () => { void reportPeer(); scanChatList(); });
+window.addEventListener("hashchange", () => { void reportPeer(); scanChatList(); window.setTimeout(() => void scanUnreadFromIndexedDb(), 1200); });
 window.addEventListener("load", () => {
   void reportPeer();
   detectIdentity();
   watchDom();
   scanChatList();
-  setInterval(detectIdentity, 3000);
+  setInterval(detectIdentity, 6000);
   setTimeout(scanChatList, 1500);
   setTimeout(scanChatList, 4000);
+  setTimeout(() => void scanUnreadFromIndexedDb(), 2000);
 });
 ipcRenderer.on("tg:insert-text", (_event, text: string) => {
   const target = getComposer();
@@ -1041,7 +1077,7 @@ ipcRenderer.on("tg:translation-settings", (_event, settings: any) => {
 
 // Safety net: Telegram Web virtualises its message list, so periodically make
 // sure everything on screen is translated even if a mutation was missed.
-window.setInterval(() => { if (translationActive()) void translateVisibleMessages(); }, 2000);
+window.setInterval(() => { if (translationActive() && !document.hidden) void translateVisibleMessages(); }, 3500);
 
 // ---- Outgoing translate-before-send with preview -----------------------------
 let bypassOutgoingTranslate = false;
@@ -1103,139 +1139,119 @@ function ensureOutgoingPreviewStyle() {
   style.id = "okscrm-outgoing-preview-style";
   style.textContent = `
     .okscrm-outgoing-preview {
-      position: absolute; left: 12px; right: 12px; bottom: calc(100% + 10px); z-index: 9999;
-      background: color-mix(in srgb, var(--surface-color, #ffffff) 92%, #eef6ff 8%);
-      color: var(--primary-text-color, #111827);
-      border: 1px solid rgba(var(--primary-color-rgb, 51,144,236), 0.18);
-      border-radius: 16px;
-      box-shadow: 0 14px 40px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.08);
-      padding: 14px;
-      font-size: 14px;
-      backdrop-filter: blur(10px);
-      -webkit-backdrop-filter: blur(10px);
-      overflow: hidden;
-      transform-origin: bottom center;
-      animation: okscrm-preview-in .18s ease-out;
+      position: fixed;
+      z-index: 2147483647;
+      background: var(--surface-color, #fff);
+      color: var(--primary-text-color, #000);
+      border: 1px solid rgba(var(--primary-color-rgb, 51,144,236), 0.16);
+      border-radius: 14px;
+      box-shadow: 0 16px 40px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15,23,42,0.06);
+      padding: 14px 14px 12px;
+      font-size: 13px;
+      max-width: 100%;
+      animation: okscrm-preview-in .16s ease-out;
+      box-sizing: border-box;
     }
-    @keyframes okscrm-preview-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: translateY(0) scale(1); } }
-    .okscrm-outgoing-preview::before {
-      content: ""; position: absolute; inset: 0 0 auto 0; height: 3px;
-      background: linear-gradient(90deg, rgba(var(--primary-color-rgb,51,144,236),0.95), rgba(99,179,237,0.75), rgba(var(--primary-color-rgb,51,144,236),0.95));
-      opacity: 0.9;
-    }
+    @keyframes okscrm-preview-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
     .okscrm-outgoing-preview-head { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px; }
     .okscrm-outgoing-preview-title {
-      font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
-      color: var(--primary-color, #3390ec); display:flex; align-items:center; gap:8px;
+      font-weight: 700; font-size: 13px; letter-spacing: .01em;
+      display:flex; align-items:center; gap:8px;
     }
     .okscrm-outgoing-preview-badge {
-      font-size: 10px; font-weight: 700; padding: 4px 8px; border-radius: 999px;
-      background: rgba(var(--primary-color-rgb,51,144,236),0.10); color: var(--primary-color,#3390ec);
-      border: 1px solid rgba(var(--primary-color-rgb,51,144,236),0.14); white-space: nowrap;
+      font-size: 10px; font-weight: 700; padding: 3px 8px; border-radius: 999px;
+      background: rgba(var(--primary-color-rgb,51,144,236),0.10);
+      color: var(--primary-color,#3390ec); text-transform: uppercase; letter-spacing: .04em;
+      white-space: nowrap;
     }
     .okscrm-outgoing-preview-label {
-      font-size: 11px; font-weight: 600; color: var(--secondary-text-color,#6b7280);
-      margin: 0 0 6px; letter-spacing: .01em;
+      font-size: 10px; font-weight: 700; color: var(--secondary-text-color,#707579);
+      margin: 8px 0 6px; text-transform: uppercase; letter-spacing: .06em;
     }
     .okscrm-outgoing-preview-original {
-      font-size: 12px; color: var(--secondary-text-color,#6b7280); margin-bottom: 10px;
-      white-space: pre-wrap; max-height: 72px; overflow: auto;
-      padding: 8px 10px; border-radius: 10px;
-      background: rgba(127,127,127,0.06); border: 1px solid rgba(127,127,127,0.10);
+      white-space: pre-wrap; word-break: break-word; line-height: 1.45;
+      color: var(--secondary-text-color,#707579); max-height: 88px; overflow: auto;
+      padding: 9px 11px; background: rgba(127,127,127,0.05); border-radius: 10px;
+      border: 1px solid rgba(127,127,127,0.08);
     }
     .okscrm-outgoing-preview-text {
-      width: 100%; min-height: 72px; max-height: 180px; resize: vertical;
-      border: 1px solid rgba(var(--primary-color-rgb,51,144,236),0.18);
-      border-radius: 12px; padding: 10px 12px; font: inherit; line-height: 1.45;
-      color: inherit; background: var(--surface-color,#fff); box-sizing: border-box;
-      outline: none; transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
+      width: 100%; min-height: 84px; max-height: 220px; resize: vertical; border-radius: 10px;
+      border: 1px solid rgba(var(--primary-color-rgb,51,144,236),0.28);
+      background: var(--surface-color,#fff); color: var(--primary-text-color,#000);
+      padding: 10px 12px; font: inherit; line-height: 1.45; outline: none; box-sizing: border-box;
+      transition: border-color .15s ease, box-shadow .15s ease;
     }
     .okscrm-outgoing-preview-text:focus {
-      border-color: rgba(var(--primary-color-rgb,51,144,236),0.45);
+      border-color: var(--primary-color,#3390ec);
       box-shadow: 0 0 0 3px rgba(var(--primary-color-rgb,51,144,236),0.10);
     }
     .okscrm-outgoing-preview-text[disabled] {
-      opacity: 1; color: var(--secondary-text-color,#6b7280);
-      background: rgba(127,127,127,0.04);
+      opacity: 0.9;
+      background: rgba(127,127,127,0.03);
     }
     .okscrm-outgoing-preview-loading {
-      border: 1px solid rgba(var(--primary-color-rgb,51,144,236),0.14);
-      border-radius: 14px;
-      padding: 14px 14px 12px;
-      background:
-        linear-gradient(180deg, rgba(var(--primary-color-rgb,51,144,236),0.06), rgba(var(--primary-color-rgb,51,144,236),0.02)),
-        var(--surface-color,#fff);
-      overflow: hidden;
-      position: relative;
+      border: 1px solid rgba(var(--primary-color-rgb,51,144,236),0.18);
+      background: rgba(var(--primary-color-rgb,51,144,236),0.04);
+      border-radius: 10px;
+      padding: 14px 12px;
+      min-height: 84px;
+      box-sizing: border-box;
     }
-    .okscrm-outgoing-preview-loading::after {
-      content: "";
-      position: absolute; inset: 0;
-      transform: translateX(-100%);
-      background: linear-gradient(90deg, transparent, rgba(255,255,255,0.55), transparent);
-      animation: okscrm-sheen 1.5s ease-in-out infinite;
-      pointer-events: none;
-    }
-    @keyframes okscrm-sheen { 100% { transform: translateX(100%); } }
     .okscrm-outgoing-preview-skeleton { display:flex; flex-direction:column; gap:10px; }
     .okscrm-outgoing-preview-skeleton span {
       display:block; height: 10px; border-radius: 999px;
-      background: linear-gradient(90deg, rgba(var(--primary-color-rgb,51,144,236),0.10) 0%, rgba(var(--primary-color-rgb,51,144,236),0.22) 45%, rgba(var(--primary-color-rgb,51,144,236),0.10) 100%);
-      background-size: 220% 100%;
-      animation: okscrm-shimmer 1.25s ease-in-out infinite;
+      width: 92%;
+      background: rgba(var(--primary-color-rgb,51,144,236),0.13);
+      animation: okscrm-skel 1.2s ease-in-out infinite;
     }
-    .okscrm-outgoing-preview-skeleton span:nth-child(2) { animation-delay: .12s; }
-    .okscrm-outgoing-preview-skeleton span:nth-child(3) { animation-delay: .24s; }
-    @keyframes okscrm-shimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
+    @keyframes okscrm-skel { 0%,100% { opacity: .35; } 50% { opacity: .9; } }
+    .okscrm-outgoing-preview-skeleton span:nth-child(2) { animation-delay: .12s; width: 74%; }
+    .okscrm-outgoing-preview-skeleton span:nth-child(3) { animation-delay: .24s; width: 52%; }
     .okscrm-outgoing-preview-loading-meta {
       margin-top: 14px; display:flex; align-items:center; gap:8px;
-      font-size: 12px; font-weight: 600; color: var(--primary-color,#3390ec);
+      font-size: 12px; color: var(--secondary-text-color,#707579);
     }
     .okscrm-outgoing-preview-loading-dot {
       width: 8px; height: 8px; border-radius: 50%;
-      background: #22c55e; box-shadow: 0 0 0 4px rgba(34,197,94,0.12);
-      animation: okscrm-pulse 1.2s ease-in-out infinite;
+      background: var(--primary-color,#3390ec);
+      box-shadow: 0 0 0 4px rgba(var(--primary-color-rgb,51,144,236),0.10);
+      animation: okscrm-pulse 1s ease-in-out infinite;
       flex: 0 0 auto;
     }
-    @keyframes okscrm-pulse { 0%,100% { box-shadow: 0 0 0 4px rgba(34,197,94,0.12); opacity:.7; } 50% { box-shadow: 0 0 0 7px rgba(34,197,94,0.08); opacity:1; } }
+    @keyframes okscrm-pulse { 0%,100% { transform: scale(.85); opacity: .45; } 50% { transform: scale(1); opacity: 1; } }
     .okscrm-outgoing-preview-loading-text { letter-spacing: .01em; }
-    .okscrm-outgoing-preview-loading-dots { display:inline-flex; gap:4px; margin-left: 2px; }
-    .okscrm-outgoing-preview-loading-dots i {
-      width: 5px; height: 5px; border-radius: 50%; background: currentColor; opacity: .35;
-      animation: okscrm-bounce 1s infinite ease-in-out;
-    }
-    .okscrm-outgoing-preview-loading-dots i:nth-child(2) { animation-delay: .15s; }
-    .okscrm-outgoing-preview-loading-dots i:nth-child(3) { animation-delay: .3s; }
-    @keyframes okscrm-bounce { 0%,80%,100% { transform: translateY(0); opacity:.35; } 40% { transform: translateY(-4px); opacity:1; } }
     .okscrm-outgoing-preview-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
     .okscrm-outgoing-preview-btn {
-      border: 0; border-radius: 10px; padding: 9px 14px; font: inherit; font-size: 13px;
-      cursor: pointer; transition: transform .06s ease, opacity .15s ease, background .15s ease;
+      border: 0; border-radius: 10px; padding: 9px 14px; font: inherit; font-size: 12px; font-weight: 700; cursor: pointer;
+      transition: transform .06s ease, opacity .15s ease, background .15s ease, filter .15s ease;
+      min-height: 36px;
     }
-    .okscrm-outgoing-preview-btn:active { transform: translateY(1px); }
+    .okscrm-outgoing-preview-btn:active:not(:disabled) { transform: translateY(1px); }
     .okscrm-outgoing-preview-btn.cancel { background: rgba(127,127,127,0.10); color: inherit; }
-    .okscrm-outgoing-preview-btn.cancel:hover { background: rgba(127,127,127,0.16); }
+    .okscrm-outgoing-preview-btn.cancel:hover:not(:disabled) { background: rgba(127,127,127,0.16); }
     .okscrm-outgoing-preview-btn.send {
-      background: var(--primary-color,#3390ec); color: #fff; font-weight: 700;
-      box-shadow: 0 6px 16px rgba(var(--primary-color-rgb,51,144,236),0.28);
+      background: var(--primary-color, #3390ec); color: #fff;
+      box-shadow: 0 4px 12px rgba(var(--primary-color-rgb,51,144,236),0.24);
+      min-width: 132px;
     }
-    .okscrm-outgoing-preview-btn.send:hover { filter: brightness(0.98); }
-    .okscrm-outgoing-preview-btn:disabled { opacity: 0.6; cursor: default; box-shadow: none; }
+    .okscrm-outgoing-preview-btn.send:hover:not(:disabled) { filter: brightness(0.97); }
+    .okscrm-outgoing-preview-btn:disabled { opacity: 0.65; cursor: default; box-shadow: none; }
     .okscrm-outgoing-preview-status {
-      font-size: 12px; color: var(--secondary-text-color,#6b7280); margin-top: 8px;
-      display:flex; align-items:center; gap:8px; min-height: 18px;
+      margin-top: 10px; font-size: 12px; color: var(--secondary-text-color,#707579); min-height: 16px;
+      display: flex; align-items: center; gap: 8px;
     }
-    .okscrm-outgoing-preview-status.loading { color: var(--primary-color,#3390ec); font-weight: 500; }
-    .okscrm-outgoing-preview-status.loading::before {
+    .okscrm-outgoing-preview-status.loading { color: var(--secondary-text-color,#707579); }
+    .okscrm-outgoing-preview-status.loading::before,
+    .okscrm-outgoing-preview-status.sending::before {
       content: ""; width: 14px; height: 14px; border-radius: 50%;
       border: 2px solid rgba(var(--primary-color-rgb,51,144,236),0.18);
       border-top-color: var(--primary-color,#3390ec);
       animation: okscrm-spin 0.8s linear infinite; flex: 0 0 auto;
     }
+    .okscrm-outgoing-preview-status.sending { color: var(--primary-color,#3390ec); font-weight: 500; }
     @keyframes okscrm-spin { to { transform: rotate(360deg); } }
-    .okscrm-outgoing-preview-status.error { color: #d97706; }
+    .okscrm-outgoing-preview-status.error { color: #b45309; }
     .okscrm-outgoing-preview-status.ready { color: #059669; }
-    @keyframes okscrm-dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } 100% { content: ""; } }
   `;
   document.head.appendChild(style);
 }
@@ -1245,27 +1261,40 @@ function findComposerContainer(): HTMLElement | null {
   return composer.closest<HTMLElement>(".chat-input, .chat-input-container, .rows-wrapper-wrapper, .chat-input-main, .input-message-container, #column-center .composer, .column-center .composer") 
     || composer.parentElement as HTMLElement | null;
 }
-function triggerRealSend() {
+function triggerRealSend(): Promise<boolean> {
   // Telegram swaps the mic button for the send button only after it processes
-  // the input event, so poll briefly instead of assuming .btn-send exists
-  // 50ms after we set the translated text.
-  const started = Date.now();
-  const trySend = () => {
-    const sendBtn = document.querySelector<HTMLElement>("button.btn-send, .btn-send, .chat-input .btn-send, button.send");
-    if (sendBtn) {
-      sendBtn.click();
-      return;
-    }
-    if (Date.now() - started < 1200) {
-      window.setTimeout(trySend, 80);
-      return;
-    }
-    const composer = getComposer();
-    if (composer) {
-      composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
-    }
-  };
-  trySend();
+  // the input event, so poll briefly instead of assuming .btn-send exists.
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const finish = (ok: boolean) => resolve(ok);
+    const composerAtStart = getComposer();
+    const trySend = () => {
+      // If composer cleared meanwhile, Telegram already sent it.
+      if (composerAtStart && getComposerText(composerAtStart).length === 0) {
+        finish(true);
+        return;
+      }
+      const sendBtn = document.querySelector<HTMLElement>("button.btn-send, .btn-send.send, .chat-input .btn-send, .btn-send");
+      if (sendBtn && !sendBtn.classList.contains("is-hidden") && !sendBtn.hasAttribute("disabled")) {
+        sendBtn.click();
+        // Give Telegram a moment to process the click.
+        window.setTimeout(() => finish(true), 120);
+        return;
+      }
+      if (Date.now() - started < 1600) {
+        window.setTimeout(trySend, 80);
+        return;
+      }
+      const composer = getComposer();
+      if (composer) {
+        composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        window.setTimeout(() => finish(true), 120);
+        return;
+      }
+      finish(false);
+    };
+    trySend();
+  });
 }
 async function showOutgoingPreview(original: string) {
   removeOutgoingPreview();
@@ -1301,14 +1330,13 @@ async function showOutgoingPreview(original: string) {
   loadingShell.className = "okscrm-outgoing-preview-loading";
   loadingShell.innerHTML = `
     <div class="okscrm-outgoing-preview-skeleton">
-      <span style="width:92%"></span>
-      <span style="width:78%"></span>
-      <span style="width:58%"></span>
+      <span></span>
+      <span></span>
+      <span></span>
     </div>
     <div class="okscrm-outgoing-preview-loading-meta">
       <span class="okscrm-outgoing-preview-loading-dot"></span>
-      <span class="okscrm-outgoing-preview-loading-text">Translating your message</span>
-      <span class="okscrm-outgoing-preview-loading-dots"><i></i><i></i><i></i></span>
+      <span class="okscrm-outgoing-preview-loading-text">Translating message...</span>
     </div>
   `;
 
@@ -1320,8 +1348,8 @@ async function showOutgoingPreview(original: string) {
   ta.style.display = "none";
 
   const status = document.createElement("div");
-  status.className = "okscrm-outgoing-preview-status loading";
-  status.textContent = "Getting the best translation...";
+  status.className = "okscrm-outgoing-preview-status";
+  status.textContent = "";
 
   const actions = document.createElement("div");
   actions.className = "okscrm-outgoing-preview-actions";
@@ -1343,24 +1371,60 @@ async function showOutgoingPreview(original: string) {
   window.addEventListener("scroll", positionOutgoingPreview, true);
   log("outgoing-preview-shown", { lang: outgoingTranslateLang, len: original.length });
 
-  cancelBtn.onclick = () => { removeOutgoingPreview(); getComposer()?.focus(); };
-  sendBtn.onclick = () => {
+  const autoSize = () => {
+    ta.style.height = "auto";
+    ta.style.height = Math.min(220, Math.max(84, ta.scrollHeight)) + "px";
+  };
+
+  let isSending = false;
+  let sendLabel = "Send translated";
+  const setSendingState = (sending: boolean) => {
+    isSending = sending;
+    cancelBtn.disabled = sending;
+    sendBtn.disabled = sending;
+    ta.disabled = sending;
+    sendBtn.textContent = sending ? "Sending..." : sendLabel;
+    status.className = "okscrm-outgoing-preview-status " + (sending ? "sending" : "ready");
+    status.textContent = sending ? "Sending message..." : "Ready to send. You can edit before sending.";
+  };
+
+  cancelBtn.onclick = () => { if (isSending) return; removeOutgoingPreview(); getComposer()?.focus(); };
+  const doSend = async () => {
     const text = ta.value.trim();
-    if (!text) return;
-    removeOutgoingPreview();
+    if (!text || isSending) return;
+    setSendingState(true);
     bypassOutgoingTranslate = true;
     setComposerText(text);
-    // triggerRealSend may poll up to ~1.2s for the send button to appear, so
-    // keep the bypass open long enough for that click to go through.
-    window.setTimeout(() => { triggerRealSend(); window.setTimeout(() => { bypassOutgoingTranslate = false; }, 2500); }, 50);
+    try {
+      // Small delay so Telegram processes the inserted text before we trigger send.
+      await new Promise((r) => window.setTimeout(r, 60));
+      const ok = await triggerRealSend();
+      if (outgoingPreviewEl !== wrap) return;
+      if (!ok) {
+        bypassOutgoingTranslate = false;
+        isSending = false;
+        cancelBtn.disabled = false;
+        sendBtn.disabled = false;
+        ta.disabled = false;
+        sendBtn.textContent = sendLabel;
+        status.className = "okscrm-outgoing-preview-status error";
+        status.textContent = "Could not trigger send. Try again.";
+        return;
+      }
+      removeOutgoingPreview();
+    } finally {
+      window.setTimeout(() => { bypassOutgoingTranslate = false; }, 2500);
+    }
   };
+  sendBtn.onclick = () => { void doSend(); };
   // Enter (without Shift) in the preview sends, like the composer itself.
   ta.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !sendBtn.disabled) {
+    if (e.key === "Enter" && !e.shiftKey && !sendBtn.disabled && !isSending) {
       e.preventDefault();
-      sendBtn.click();
+      void doSend();
     }
   });
+  ta.addEventListener("input", autoSize);
 
   try {
     const result = await requestTranslation(original, outgoingTranslateLang, true);
@@ -1373,9 +1437,13 @@ async function showOutgoingPreview(original: string) {
       ta.value = original;
       ta.placeholder = "Edit message...";
       sendBtn.disabled = false;
-      sendBtn.textContent = "Send original";
+      sendLabel = "Send original";
+      sendBtn.textContent = sendLabel;
       status.className = "okscrm-outgoing-preview-status error";
-      status.textContent = `Translation failed: ${result.error || "Unknown error"}`;
+      status.textContent = result.error ? `Translation failed: ${result.error}` : "Translation failed. You can send the original message.";
+      autoSize();
+      ta.focus();
+      ta.setSelectionRange(ta.value.length, ta.value.length);
       return;
     }
     loadingShell.style.display = "none";
@@ -1384,7 +1452,8 @@ async function showOutgoingPreview(original: string) {
     ta.value = translated;
     sendBtn.disabled = false;
     status.className = "okscrm-outgoing-preview-status ready";
-    status.textContent = "Ready - review or edit, then send.";
+    status.textContent = "Ready to send. You can edit before sending.";
+    autoSize();
     ta.focus();
     ta.setSelectionRange(ta.value.length, ta.value.length);
   } catch (e: any) {
@@ -1395,9 +1464,11 @@ async function showOutgoingPreview(original: string) {
     ta.value = original;
     ta.placeholder = "Edit message...";
     sendBtn.disabled = false;
-    sendBtn.textContent = "Send original";
+    sendLabel = "Send original";
+    sendBtn.textContent = sendLabel;
     status.className = "okscrm-outgoing-preview-status error";
     status.textContent = `Translation error: ${String(e?.message || e || "Unknown error")}`;
+    autoSize();
   }
 }
 
@@ -1432,6 +1503,29 @@ document.addEventListener("click", (e) => {
   void maybeInterceptOutgoingSend(e);
 }, true);
 
+// Delegated hover fallback: works even if Telegram re-renders the marker node.
+document.addEventListener("mousemove", (event) => {
+  lastPointerX = event.clientX;
+  lastPointerY = event.clientY;
+}, true);
+function handleDuplicateMarkerHover(event: MouseEvent) {
+  const target = (event.target as HTMLElement | null)?.closest?.(".okscrm-heart-marker, .okscrm-dup-badge") as HTMLElement | null;
+  if (!target) return;
+  const peerId = peerIdForElement(target);
+  if (!peerId || !duplicatePeers[peerId]) return;
+  showDuplicatePopup(peerId, target, false);
+}
+document.addEventListener("mouseover", handleDuplicateMarkerHover, true);
+// Some Telegram builds re-render on pointer events without a fresh mouseover.
+document.addEventListener("pointerover", handleDuplicateMarkerHover as EventListener, true);
+document.addEventListener("mouseout", (event) => {
+  const target = (event.target as HTMLElement | null)?.closest?.(".okscrm-heart-marker, .okscrm-dup-badge") as HTMLElement | null;
+  if (!target) return;
+  const related = event.relatedTarget as Node | null;
+  if (related && (target.contains(related) || dupPopup?.contains(related))) return;
+  scheduleDuplicatePopupClose(200);
+}, true);
+
 // ---- Realtime duplicate badges in this account's chat list -------------------
 // The CRM tells us which chats belong to a client already worked by another
 // agent or another Telegram account; we mark those rows right in Telegram.
@@ -1447,6 +1541,7 @@ let duplicatePeers: Record<string, DuplicatePeerInfo> = {};
 let registeredPeerIds = new Set<string>();
 let hasRegisteredPeerInfo = false;
 let lastChatListKey = "";
+let lastChatListCheapKey = "";
 let chatListTimer: number | null = null;
 let lastDbChatListKey = "";
 let dbScanTimer: number | null = null;
@@ -1467,9 +1562,10 @@ function ensureBadgeStyle() {
   const style = document.createElement("style");
   style.id = "okscrm-dup-style";
   style.textContent = `
-    .okscrm-dup-badge { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 8px; font-size: 10px; font-weight: 700; letter-spacing: .03em; color: #fff; background: #ef4444; vertical-align: middle; flex: none; cursor: pointer; }
+    .okscrm-dup-badge { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 8px; font-size: 10px; font-weight: 700; letter-spacing: .03em; color: #fff; background: #ef4444; vertical-align: middle; flex: none; cursor: pointer; pointer-events: auto !important; position: relative; z-index: 5; }
     .okscrm-dup-badge.okscrm-dup-same { background: #f59e0b; }
-    .okscrm-heart-marker { display: inline-block; margin-left: 4px; font-size: 12px; line-height: 1; vertical-align: middle; flex: none; cursor: pointer; }
+    .okscrm-heart-marker { display: inline-block; margin-left: 2px; padding: 2px 4px; border-radius: 6px; font-size: 13px; line-height: 1; vertical-align: middle; flex: none; cursor: pointer; transition: background .12s ease; pointer-events: auto !important; position: relative; z-index: 5; }
+    .okscrm-heart-marker:hover { background: rgba(255,45,85,0.12); }
     .okscrm-dup-pop { position: fixed; z-index: 2147483647; width: 306px; max-width: calc(100vw - 16px); background: #0d0f14; color: #e8ecf4; border: 1px solid rgba(255,255,255,.16); border-radius: 12px; padding: 12px 14px; box-shadow: 0 12px 32px rgba(0,0,0,.5); font: 12px/1.45 system-ui,sans-serif; }
     .okscrm-dup-pop-title { font-size: 13px; font-weight: 700; color: #ff6b81; margin-bottom: 6px; }
     .okscrm-dup-pop-row { display: flex; gap: 8px; margin-top: 4px; }
@@ -1558,8 +1654,43 @@ let dupPopup: HTMLElement | null = null;
 let dupPopupPeerId = "";
 let dupPopupDown: ((event: MouseEvent) => void) | null = null;
 let dupPopupKey: ((event: KeyboardEvent) => void) | null = null;
+let dupPopupHoverTimer: number | null = null;
+let dupPopupPinned = false;
+let lastPointerX = 0;
+let lastPointerY = 0;
 
-function closeDuplicatePopup() {
+// Telegram re-renders chat rows while the pointer sits still. That detaches the
+// old badge/heart and fires mouseout, which used to close the popup instantly.
+// Before closing, check what is actually under the pointer now.
+function pointerStillOnDuplicate(peerId: string): boolean {
+  if (!peerId) return false;
+  let el: HTMLElement | null = null;
+  try { el = document.elementFromPoint(lastPointerX, lastPointerY) as HTMLElement | null; } catch { return false; }
+  if (!el) return false;
+  if (dupPopup?.contains(el)) return true;
+  const marker = el.closest?.(".okscrm-heart-marker, .okscrm-dup-badge") as HTMLElement | null;
+  if (marker && peerIdForElement(marker) === peerId) return true;
+  const row = el.closest?.("[data-peer-id]") as HTMLElement | null;
+  return !!row && (row.getAttribute("data-peer-id") || "") === peerId;
+}
+
+function cancelDuplicatePopupClose() {
+  if (dupPopupHoverTimer) { window.clearTimeout(dupPopupHoverTimer); dupPopupHoverTimer = null; }
+}
+function scheduleDuplicatePopupClose(delay = 140) {
+  cancelDuplicatePopupClose();
+  if (dupPopupPinned) return;
+  dupPopupHoverTimer = window.setTimeout(() => {
+    dupPopupHoverTimer = null;
+    if (dupPopupPinned) return;
+    if (pointerStillOnDuplicate(dupPopupPeerId)) return;
+    closeDuplicatePopup();
+  }, delay);
+}
+
+function closeDuplicatePopup(force = false) {
+  if (!force && dupPopupPinned) return;
+  cancelDuplicatePopupClose();
   if (dupPopupDown) document.removeEventListener("mousedown", dupPopupDown, true);
   if (dupPopupKey) document.removeEventListener("keydown", dupPopupKey, true);
   dupPopup?.remove();
@@ -1567,6 +1698,7 @@ function closeDuplicatePopup() {
   dupPopupPeerId = "";
   dupPopupDown = null;
   dupPopupKey = null;
+  dupPopupPinned = false;
 }
 
 function duplicatePopupRow(parent: HTMLElement, key: string, value: string) {
@@ -1584,16 +1716,25 @@ function duplicatePopupRow(parent: HTMLElement, key: string, value: string) {
 
 // Clicking the ❤ / badge opens this popup in the Telegram window. It shows the
 // Telegram @username of the account the client was already contacted from.
-function showDuplicatePopup(peerId: string, anchor: HTMLElement) {
+// Hovering/clicking the red heart or badge shows who claimed the client and from which account.
+function showDuplicatePopup(peerId: string, anchor: HTMLElement, pinned = false) {
   const info = duplicatePeers[peerId];
   if (!info) return;
-  closeDuplicatePopup();
+  if (dupPopup && dupPopupPeerId === peerId) {
+    if (pinned) dupPopupPinned = true;
+    cancelDuplicatePopupClose();
+    return;
+  }
+  closeDuplicatePopup(true);
   ensureBadgeStyle();
+  dupPopupPinned = pinned;
 
   const pop = document.createElement("div");
   pop.className = "okscrm-dup-pop";
   pop.setAttribute("role", "dialog");
   pop.setAttribute("aria-label", "Duplicate client details");
+  pop.addEventListener("mouseenter", () => cancelDuplicatePopupClose());
+  pop.addEventListener("mouseleave", () => scheduleDuplicatePopupClose(160));
 
   const title = document.createElement("div");
   title.className = "okscrm-dup-pop-title";
@@ -1607,12 +1748,12 @@ function showDuplicatePopup(peerId: string, anchor: HTMLElement) {
   if (clientName || clientUsername) {
     duplicatePopupRow(pop, "Client", [clientName, clientUsername ? `@${clientUsername}` : ""].filter(Boolean).join(" · "));
   }
-  duplicatePopupRow(pop, "Telegram", duplicateAccountText(info) || "another account");
-  if (info.agentName) duplicatePopupRow(pop, "Agent", info.agentName);
+  if (info.agentName) duplicatePopupRow(pop, "Claimed by", info.agentName);
+  duplicatePopupRow(pop, "Account", duplicateAccountText(info) || "Another account");
 
   const hint = document.createElement("div");
   hint.className = "okscrm-dup-pop-hint";
-  hint.textContent = "This client already exists on another Telegram account. Keep one account per client.";
+  hint.textContent = "This client is already claimed on another Telegram account.";
   pop.appendChild(hint);
 
   document.body.appendChild(pop);
@@ -1632,10 +1773,10 @@ function showDuplicatePopup(peerId: string, anchor: HTMLElement) {
   const down = (event: MouseEvent) => {
     if (!dupPopup) return;
     const target = event.target as Node;
-    if (!dupPopup.contains(target) && !anchor.contains(target)) closeDuplicatePopup();
+    if (!dupPopup.contains(target) && !anchor.contains(target)) closeDuplicatePopup(true);
   };
   const key = (event: KeyboardEvent) => {
-    if (event.key === "Escape") closeDuplicatePopup();
+    if (event.key === "Escape") closeDuplicatePopup(true);
   };
   dupPopupDown = down;
   dupPopupKey = key;
@@ -1682,18 +1823,23 @@ function applyHeartMarkers() {
     }
 
     for (let i = 1; i < existing.length; i++) { existing[i].remove(); removed += 1; }
+    const bindHeart = (el: HTMLElement) => {
+      el.title = duplicateTitleFor(peerId);
+      el.onclick = (event) => { event.preventDefault(); event.stopPropagation(); showDuplicatePopup(peerId, el, true); };
+      el.onmouseenter = () => showDuplicatePopup(peerId, el, false);
+      el.onmouseleave = () => scheduleDuplicatePopupClose(160);
+    };
     if (existing.length > 0) {
-      existing[0].title = duplicateTitleFor(peerId);
-      existing[0].onclick = (event) => { event.preventDefault(); event.stopPropagation(); showDuplicatePopup(peerId, existing[0]); };
+      bindHeart(existing[0]);
+      for (let i = 1; i < existing.length; i += 1) existing[i].remove();
       continue;
     }
     const heart = document.createElement("span");
     heart.className = "okscrm-heart-marker";
-    heart.textContent = "❤️";
-    heart.title = duplicateTitleFor(peerId);
+    heart.textContent = "\u2764";
     heart.style.color = "#ff2d55";
     heart.style.display = "inline-block";
-    heart.onclick = (event) => { event.preventDefault(); event.stopPropagation(); showDuplicatePopup(peerId, heart); };
+    bindHeart(heart);
     title.appendChild(heart);
     added += 1;
   }
@@ -1725,17 +1871,20 @@ function applyDuplicateBadges() {
     const sameAgent = info.kind === "SAME_AGENT_OTHER_ACCOUNT";
     const text = sameAgent ? "DUP" : "TAKEN";
     const title = duplicateTitleFor(id);
-    if (existing && existing.textContent === text && existing.title === title) {
-      existing.className = `okscrm-dup-badge${sameAgent ? " okscrm-dup-same" : ""}`;
-      existing.onclick = (event) => { event.preventDefault(); event.stopPropagation(); showDuplicatePopup(id, existing); };
+    const bindBadge = (el: HTMLElement) => {
+      el.className = `okscrm-dup-badge${sameAgent ? " okscrm-dup-same" : ""}`;
+      el.textContent = text;
+      el.title = title;
+      el.onclick = (event) => { event.preventDefault(); event.stopPropagation(); showDuplicatePopup(id, el, true); };
+      el.onmouseenter = () => showDuplicatePopup(id, el, false);
+      el.onmouseleave = () => scheduleDuplicatePopupClose(160);
+    };
+    if (existing) {
+      bindBadge(existing);
       continue;
     }
-    existing?.remove();
     const badge = document.createElement("span");
-    badge.className = `okscrm-dup-badge${sameAgent ? " okscrm-dup-same" : ""}`;
-    badge.textContent = text;
-    badge.title = title;
-    badge.onclick = (event) => { event.preventDefault(); event.stopPropagation(); showDuplicatePopup(id, badge); };
+    bindBadge(badge);
     chatRowTitle(row).appendChild(badge);
   }
   applyHeartMarkers();
@@ -1891,6 +2040,43 @@ function scheduleDbChatListScan(delay = 1500, force = false) {
   }, delay);
 }
 
+// Per-session unread count. Telegram Web stores each dialog with unread_count,
+// so the account's total is available even when another account is on screen.
+// This powers the new-message label on the session cards.
+let reportedUnread = -1;
+let unreadScanInFlight = false;
+async function scanUnreadFromIndexedDb() {
+  if (unreadScanInFlight) return;
+  unreadScanInFlight = true;
+  try {
+    let total = 0;
+    for (const databaseName of await listTwebDatabases()) {
+      const db = await openDb(databaseName);
+      if (!db) continue;
+      try {
+        if (!db.objectStoreNames.contains("dialogs")) continue;
+        for (const raw of await readAll(db, "dialogs")) {
+          const dialog = raw?.dialog ?? raw;
+          const count = Number(dialog?.unread_count ?? dialog?.unreadCount ?? 0);
+          if (Number.isFinite(count) && count > 0) total += Math.min(count, 999);
+        }
+      } finally {
+        try { db.close(); } catch {}
+      }
+    }
+    total = Math.min(total, 9999);
+    if (total !== reportedUnread) {
+      reportedUnread = total;
+      ipcRenderer.send("tg:unread-count", { accountId, count: total });
+      log("unread-scan", { total });
+    }
+  } catch (err: any) {
+    log("unread-scan-error", err?.message || String(err));
+  } finally {
+    unreadScanInFlight = false;
+  }
+}
+
 function scanChatList() {
   applyDuplicateBadges();
   if (chatListTimer) return;
@@ -1898,6 +2084,13 @@ function scanChatList() {
     chatListTimer = null;
     void (async () => {
       const rows = chatListRows().slice(0, 300);
+      // Cheap change detection before copying every title / loading users.
+      const cheapKey = rows.map((row) => {
+        const title = chatRowTitle(row);
+        return (row.getAttribute("data-peer-id") || "") + ":" + (title?.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120);
+      }).join("|");
+      if (!rows.length || cheapKey === lastChatListCheapKey) return;
+      lastChatListCheapKey = cheapKey;
       // Enrich every visible chat with username + phone from Telegram's own
       // user store, so the CRM scan stores the Telegram user id together with
       // username and phone — not just the numeric id. That is what lets the
@@ -1954,6 +2147,9 @@ ipcRenderer.on("tg:registered-peers", (_event, payload: any) => {
 });
 // Re-poll periodically so a client claimed elsewhere a moment ago gets badged
 // without the agent having to scroll or reopen anything.
-window.setInterval(() => { lastChatListKey = ""; scanChatList(); }, 10000);
-window.setInterval(() => { lastDbChatListKey = ""; void scanChatListFromIndexedDB(true); }, 30000);
-window.setInterval(() => { applyHeartMarkers(); }, 3000);
+window.setInterval(() => { if (document.hidden) return; lastChatListKey = ""; lastChatListCheapKey = ""; scanChatList(); }, 12000);
+window.setInterval(() => { if (document.hidden) return; lastDbChatListKey = ""; void scanChatListFromIndexedDB(true); }, 60000);
+window.setInterval(() => { if (!document.hidden) applyHeartMarkers(); }, 5000);
+// Runs even while this account is hidden so every session card stays current.
+window.setInterval(() => { void scanUnreadFromIndexedDb(); }, 5000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) void scanUnreadFromIndexedDb(); });

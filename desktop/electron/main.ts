@@ -6,6 +6,12 @@ import { extname, join, resolve, sep } from "node:path";
 
 const { autoUpdater } = electronUpdater;
 
+// Performance: keep Telegram Web responsive and reuse disk cache aggressively.
+app.commandLine.appendSwitch("disable-renderer-backgrounding");
+app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
+app.commandLine.appendSwitch("enable-gpu-rasterization");
+app.commandLine.appendSwitch("disk-cache-size", String(256 * 1024 * 1024));
+
 type Account = { _id: string; label: string; phoneNumber?: string; proxyUrl?: string; status?: string };
 type SavedAuthSession = { server: string; token: string; user: { id: string; name: string; role: string; orgId: string } };
 let mainWindow: BrowserWindow | null = null;
@@ -131,6 +137,11 @@ function setupAutoUpdater() {
 let pendingActiveId: string | null = null;
 let views = new Map<string, WebContentsView>();
 let identities = new Map<string, any>();
+// Unread message count per Telegram account, parsed from the web client tab
+// title (for example "(3) Telegram"). Telegram keeps updating that title even
+// while the account's view is hidden, so every session can be badged without
+// polling the CRM server.
+let unreadByAccount = new Map<string, number>();
 let muted = false;
 let closingToTray = false;
 let customBounds: { x: number; y: number; width: number; height: number } | null = null;
@@ -230,6 +241,13 @@ const vlog = (...args: unknown[]) => { if (VERBOSE_LOG) console.log(...args); };
 
 function send(channel: string, payload: unknown) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
+}
+
+function publishAccountUnread(accountId: string, count: number) {
+  const next = Math.max(0, Math.floor(Number(count) || 0));
+  if (unreadByAccount.get(accountId) === next) return;
+  unreadByAccount.set(accountId, next);
+  send("tg:account-unread", { accountId, count: next });
 }
 
 function canShowTelegramViews(): boolean {
@@ -522,6 +540,8 @@ function stopIdentityWatch(accountId: string) {
 
 function destroyTelegramView(accountId: string) {
   stopIdentityWatch(accountId);
+  if (unreadByAccount.get(accountId) !== 0) publishAccountUnread(accountId, 0);
+  unreadByAccount.delete(accountId);
   if (pendingActiveId === accountId) pendingActiveId = null;
   const view = views.get(accountId);
   if (view) {
@@ -583,7 +603,7 @@ function startIdentityWatch(view: WebContentsView, accountId: string) {
   // First probe soon after load so a signed-in session turns ONLINE quickly,
   // then poll every 4s; the heavy scan only runs when the light probe changes.
   setTimeout(() => run(true), 600);
-  identityTimers.set(accountId, setInterval(() => run(false), 4000));
+  identityTimers.set(accountId, setInterval(() => run(false), 6000));
 }
 
 async function createTelegramView(account: Account) {
@@ -638,6 +658,7 @@ async function createTelegramView(account: Account) {
       sandbox: true,
       webviewTag: false,
       devTools: !app.isPackaged,
+      spellcheck: false,
       backgroundThrottling: false
     }
   });
@@ -655,6 +676,7 @@ async function createTelegramView(account: Account) {
     ]);
     menu.popup();
   });
+
   // Never let the Telegram view navigate to an arbitrary site with this
   // session/preload attached. Ordinary links open in the system browser.
   view.webContents.on("will-navigate", (event, url) => {
@@ -1154,24 +1176,30 @@ ipcMain.on("tg:peer-detected", (event, payload: any) => {
   if (!payload?.accountId || !payload?.peerId || payload.isArchived) return;
   send("tg:peer-detected", payload);
 });
+ipcMain.on("tg:unread-count", (event, payload: any) => {
+  if (!allowTelegram(event)) return;
+  if (!payload?.accountId) return;
+  publishAccountUnread(String(payload.accountId), Number(payload.count) || 0);
+});
 ipcMain.on("tg:incoming-message", (event, payload: any) => {
   if (!allowTelegram(event)) return;
   if (!payload?.accountId || payload.isArchived) return;
   const account = accounts.find(item => item._id === payload.accountId);
-  const title = `${account?.label ?? "Telegram"} â€¢ New message from ${payload.senderName ?? "Client"}`;
+  const identity = identities.get(String(payload.accountId));
+  const label = String(account?.label || identity?.telegramName || "Telegram").trim();
+  const username = String(identity?.telegramUsername || "").trim().replace(/^@/, "");
+  const phone = String(identity?.phoneNumber || account?.phoneNumber || "").trim();
+  const accountText = `${label}${username ? ` (@${username})` : phone ? ` (${phone})` : ""}`;
+  const sender = String(payload.senderName || "").trim();
+  const knownSender = sender && !/^telegram contact$/i.test(sender) && !/^client$/i.test(sender);
+  // Notification rules: show the receiving Telegram account and the original
+  // message text only. Auto-translation stays in the chat UI, not in toasts.
+  const title = knownSender
+    ? `New message from ${sender} - ${accountText}`
+    : `New message - ${accountText}`;
   const preview = String(payload.messagePreview ?? "New Telegram message");
   send("tg:incoming-message", payload);
-  if (!translationSettings.enabled) { notify(title, preview, payload.accountId, payload.peerId); return; }
-  // Show the alert in the agent's language, but never hold it up for more than 1.5s.
-  Promise.race([
-    translateText(preview, translationSettings.targetLang),
-    delay(1500).then(() => ({ text: "", error: "timeout" } as TranslateResult))
-  ])
-    .catch(() => ({ text: "", error: "failed" } as TranslateResult))
-    .then((result) => {
-      const translated = String(result?.text || "");
-      notify(title, translated && translated.toLowerCase() !== preview.toLowerCase() ? `${translated}\n(${preview.slice(0, 80)})` : preview, payload.accountId, payload.peerId);
-    });
+  notify(title, preview, payload.accountId, payload.peerId);
 });
 ipcMain.on("tg:chatlist-peers", (event, payload: any) => {
   if (!allowTelegram(event)) return;
@@ -1246,6 +1274,10 @@ ipcMain.on("crm:notify", (event, payload: any) => {
   notify(String(payload?.title ?? "OKSCRM alert"), String(payload?.body ?? "New CRM activity"));
 });
 ipcMain.handle("tg:get-active", (event) => { requireMain(event); return activeId; });
+ipcMain.handle("tg:get-unread-counts", (event) => {
+  requireMain(event);
+  return Object.fromEntries(unreadByAccount);
+});
 ipcMain.handle("app:show", (event) => { requireMain(event); return showWindow(); });
 ipcMain.handle("app:get-version", (event) => { requireMain(event); return app.getVersion(); });
 ipcMain.handle("app:get-update-status", (event) => { requireMain(event); return currentUpdateStatus; });

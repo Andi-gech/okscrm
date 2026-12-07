@@ -19,6 +19,7 @@ declare global {
       setMuted(value: boolean): Promise<boolean>;
       notify(payload: { title: string; body: string }): void;
       getActiveAccount(): Promise<string | null>;
+      getUnreadCounts(): Promise<Record<string, number>>;
       show(): Promise<void>;
       getAppVersion(): Promise<string>;
       getUpdateStatus(): Promise<{ state: "idle" | "checking" | "available" | "downloading" | "downloaded" | "up-to-date" | "error"; version?: string; percent?: number; message?: string }>;

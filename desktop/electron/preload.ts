@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld("okscrm", {
   setMuted: (value: boolean) => ipcRenderer.invoke("notifications:set-muted", value),
   notify: (payload: { title: string; body: string }) => ipcRenderer.send("crm:notify", payload),
   getActiveAccount: () => ipcRenderer.invoke("tg:get-active"),
+  getUnreadCounts: () => ipcRenderer.invoke("tg:get-unread-counts"),
   show: () => ipcRenderer.invoke("app:show"),
   getAppVersion: () => ipcRenderer.invoke("app:get-version"),
   getUpdateStatus: () => ipcRenderer.invoke("app:get-update-status"),
@@ -28,7 +29,7 @@ contextBridge.exposeInMainWorld("okscrm", {
   windowClose: () => ipcRenderer.invoke("window:close"),
   windowIsMaximized: () => ipcRenderer.invoke("window:is-maximized"),
   on: (channel: string, callback: (payload: any) => void) => {
-    const allowed = ["tg:active-account", "tg:account-loaded", "tg:peer-detected", "tg:incoming-message", "tg:chatlist-peers", "tg:status", "tg:identity", "tg:session-state", "app:error", "app:update-status", "notifications:muted", "window:state"];
+    const allowed = ["tg:active-account", "tg:account-loaded", "tg:peer-detected", "tg:incoming-message", "tg:chatlist-peers", "tg:account-unread", "tg:status", "tg:identity", "tg:session-state", "app:error", "app:update-status", "notifications:muted", "window:state"];
     if (!allowed.includes(channel)) return () => {};
     const listener = (_event: unknown, payload: any) => callback(payload);
     ipcRenderer.on(channel, listener);

@@ -1,6 +1,6 @@
 {
   "name": "@okscrm/desktop",
-  "version": "1.0.4",
+  "version": "0.8.1",
   "private": true,
   "type": "module",
   "description": "OKSCRM desktop CRM for real-estate teams working through Telegram",

@@ -1,0 +1,201 @@
+OKSCRM - NOTIFICATION IMPLEMENTATION PLAN
+=========================================
+
+IMPLEMENTED IN 0.8.1
+--------------------
+- Notification body is the original message text only. Auto-translation no
+  longer applies to notifications (chat translation is unchanged).
+- Notification title shows the sender and the receiving Telegram session:
+  "New message from <client> - <label> (@username)".
+- Each session card shows a red unread count pill (a dot when the sidebar is
+  collapsed).
+- Unread totals are read from Telegram Web's IndexedDB "dialogs" store every
+  5 seconds, including sessions that are not currently visible. This is more
+  reliable than the tab title, which uses the format "N notifications" and
+  blinks.
+- The remaining sections below are the original plan and are kept for
+  reference.
+
+Goal
+----
+1. New-message notifications must show only the original message text
+   (no translation) and clearly show which Telegram account/session
+   received it.
+2. Each Telegram session card in the left sidebar must show a label
+   when that session has new/unread messages.
+
+
+CURRENT BEHAVIOR
+----------------
+- Notification is a native Windows toast created in:
+  desktop/electron/main.ts  (notify, tg:incoming-message handler)
+
+- Current title:
+  "<account label> - New message from Telegram contact"
+
+- Current body:
+  Message preview (max 240 chars). If auto-translate is enabled, the
+  body shows the translated text plus the original snippet.
+
+- Detection only runs for the currently open chat in the active
+  Telegram account (scanNewMessages in desktop/electron/preload-telegram.ts).
+
+- Session cards in App.tsx show only Online/Offline. There is no unread
+  state per Telegram account.
+
+
+PLAN 1 - NOTIFICATION CONTENT
+-----------------------------
+Files:
+  desktop/electron/main.ts
+  desktop/electron/preload-telegram.ts
+
+Changes:
+1. Remove the translation Promise.race block from the
+   tg:incoming-message handler.
+   - In-chat translation stays exactly as it is.
+   - Only notification text stops being translated.
+
+2. Build the notification title from the receiving session:
+   "New message - <label> (@username)"
+   or
+   "New message - <label> (<phone>)"
+   when the session has no username.
+
+   Example:
+   New message - Sales (@okscrm_sales)
+
+3. Body = payload.messagePreview, unchanged original text, max 240
+   characters (Windows toast limit).
+
+4. Read the real contact name from the open chat header in
+   scanNewMessages instead of hardcoding "Telegram contact".
+   Optional title format:
+   "New message from <client> - <label> (@username)"
+
+5. Keep existing behavior:
+   - No toast while the OKSCRM window is focused.
+   - Mute setting respected.
+   - Clicking the toast restores the window, switches to the correct
+     Telegram account, and opens that chat.
+
+Result example:
+   New message - Sales (@okscrm_sales)
+   Hello, is the apartment still available?
+
+
+PLAN 2 - DETECT NEW MESSAGES PER SESSION
+----------------------------------------
+File:
+  desktop/electron/main.ts
+
+Telegram Web updates each tab title to "(N) Telegram" when that account
+has unread messages, even while the view is hidden. Use that as the
+per-session unread source.
+
+Changes:
+1. For each Telegram WebContentsView, listen to:
+   webContents.on("page-title-updated")
+
+2. Parse the leading unread count:
+   /^\((\d+)\)/
+
+3. Keep a map:
+   unreadByAccount: Map<accountId, number>
+
+4. When the count changes, send to the renderer:
+   channel: "tg:account-unread"
+   payload: { accountId, count }
+
+5. Read the initial title on did-finish-load.
+
+6. Set count to 0 and remove the entry on:
+   - shutdownAccount
+   - account deletion
+   - view destruction
+
+7. Telegram views already use backgroundThrottling: false, so hidden
+   sessions keep receiving updates.
+
+Fallback:
+   If Telegram stops updating the title, add a small preload scanner
+   that sums unread badges from .chatlist-chat / .ListItem and emits
+   the same event. Validate title behavior on the live app first.
+
+This gives badges for messages in ANY chat of ANY session, not only
+the chat that was left open.
+
+
+PLAN 3 - SHOW LABEL ON EACH SESSION CARD
+----------------------------------------
+Files:
+  desktop/electron/preload.ts
+  desktop/src/ui/App.tsx
+  desktop/src/ui/styles.css
+
+Changes:
+1. Whitelist "tg:account-unread" in the okscrm.on allowed channels.
+
+2. Add unreadByAccount state in App.tsx, subscribe once, pass it into
+   AgentView.
+
+3. Render on each agent-account-card:
+   - Expanded sidebar: red pill with the count next to the name (e.g. 3).
+   - No count available: "NEW".
+   - Collapsed sidebar: small red dot on the avatar.
+   - Tooltip / ARIA: "3 unread messages in Sales".
+
+4. Clear the badge when:
+   - count reaches 0 (Telegram reports it read)
+   - session is turned off
+   - account is deleted
+
+5. Muted sessions still show the badge; muting affects notifications only.
+
+6. Optional: aggregate dot on the group pill when any session in that
+   group is unread.
+
+7. Add a getUnreadCounts() IPC snapshot so badges restore immediately
+   after a renderer restart.
+
+
+EDGE CASES
+----------
+- Account offline/logged out: no title count, no badge.
+- Two sessions sharing one Telegram login: both may show the same
+  count; acceptable unless merged counts are requested.
+- App focused: no toast, but the session badge still updates.
+- Translation enabled: notification stays original; in-chat translation
+  is unaffected.
+- App restart: unread counts restored from the initial title read.
+
+
+VERIFICATION
+------------
+1. Two accounts: send a message to account B while viewing A.
+   B's session card gets a badge; no toast while the window is focused.
+2. Minimize the window: toast appears with the original text and B's
+   label/username.
+3. Enable translation: toast still shows the original text.
+4. Open B and read the chat: badge clears.
+5. Turn B off: badge disappears.
+6. Click the toast: correct account and chat open.
+7. Run:
+   npx tsc --noEmit -p desktop/tsconfig.json
+8. Rebuild NSIS installer.
+
+
+DECISIONS NEEDED
+----------------
+1. Badge style:
+   - unread count pill (recommended)
+   - word "NEW"
+
+2. "Which account it was sent from":
+   - receiving Telegram session (planned)
+   - client/sender name
+   - both (recommended title: "New message from <client> - <label> (@username)")
+
+3. Version:
+   - rebuild as 0.8.1 to distinguish from the existing 0.8.0 installer (recommended)
+   - or keep 0.8.0

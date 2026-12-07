@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Activity,
   ArrowLeft,
@@ -9,6 +10,7 @@ import {
   Check,
   FileText,
   Globe,
+  Info,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -38,7 +40,42 @@ import { createClient } from "../lib/auth-client";
 type Role = "OWNER" | "AGENT";
 type User = { id: string; name: string; role: Role; orgId: string };
 type Account = { _id: string; label: string; phoneNumber?: string; status?: string; assignedAgentId?: string | null; telegramUsername?: string; telegramName?: string; profilePhoto?: string; telegramUserId?: string; duplicateOf?: { _id: string; label: string; telegramUsername?: string } | null };
-type Lead = { _id: string; telegramUserId?: string; clientName: string; telegramUsername: string; phoneNumber: string; claimedByAgentName: string; leadStage: string; preferredLocation: string; chosenId?: string; notes: string; isArchived: boolean; updatedAt: string };
+type LeadContact = {
+  accountId: string;
+  agentId?: string;
+  agentName?: string;
+  accountTelegramUserId?: string;
+  accountUsername?: string;
+  accountPhoneNumber?: string;
+  lastSeenAt?: string;
+};
+
+type Lead = {
+  _id: string;
+  telegramUserId?: string;
+  clientName: string;
+  telegramUsername: string;
+  phoneNumber: string;
+  claimedByAgentId?: string;
+  claimedByAgentName: string;
+  claimedViaAccountId?: string | null;
+  contacts?: LeadContact[];
+  leadStage: string;
+  preferredLocation: string;
+  chosenId?: string;
+  notes: string;
+  isArchived: boolean;
+  updatedAt: string;
+};
+
+type OpenChat = {
+  accountId: string;
+  peerId: string;
+  clientName: string;
+  telegramUsername?: string;
+  phoneNumber?: string;
+  detectedAt: number;
+};
 type Agent = { id: string; name: string; username?: string; isActive: boolean };
 type DashboardStats = { byAgent: { _id: string; agentName: string; count: number }[]; byStage: { _id: string; count: number }[]; duplicates: any[] };
 
@@ -110,6 +147,16 @@ type DuplicateInfo = {
   otherAccountPhoneNumber?: string;
 };
 
+// Shape returned by /api/leads/lookup-many and used to draw TAKEN/DUP badges.
+type DuplicatePeerInfo = {
+  kind: "OTHER_AGENT" | "SAME_AGENT_OTHER_ACCOUNT" | string;
+  agentName?: string;
+  accountLabels?: string[];
+  accounts?: { accountId?: string; label?: string; agentName?: string; telegramUsername?: string; phoneNumber?: string }[];
+  clientName?: string;
+  clientUsername?: string;
+};
+
 // "New session (@isuu_7444)" is far more useful than just the CRM label,
 // because both copies of one Telegram login often share the same label.
 function describeAccount(a: { label?: string; telegramUsername?: string; phoneNumber?: string } | null | undefined): string {
@@ -118,6 +165,13 @@ function describeAccount(a: { label?: string; telegramUsername?: string; phoneNu
   if (username) return `${label} (@${username})`;
   if (a?.phoneNumber) return `${label} (${a.phoneNumber})`;
   return label;
+}
+
+function duplicatePeerAccountText(info: DuplicatePeerInfo | null | undefined): string {
+  if (!info) return "Unknown account";
+  if (info.accounts?.length) return info.accounts.map((a) => describeAccount(a)).join(" / ");
+  const labels = (info.accountLabels ?? []).filter(Boolean);
+  return labels.length ? labels.join(" / ") : "Unknown account";
 }
 
 function describeDuplicate(d: DuplicateInfo): { title: string; body: string } {
@@ -175,6 +229,11 @@ export default function App() {
   const [selectedLead, setSelectedLead] = useState<Lead | null>(null);
   const [templates, setTemplates] = useState<any[]>([]);
   const [muted, setMuted] = useState(false);
+  const [openChats, setOpenChats] = useState<Record<string, OpenChat>>({});
+  // Duplicate map per Telegram account (same data that drives TAKEN/DUP badges
+  // inside the Telegram chat list). Kept in the CRM renderer so the Chat tab can
+  // explain TAKEN chats even when the lead belongs to another agent.
+  const [duplicatePeerInfo, setDuplicatePeerInfo] = useState<Record<string, Record<string, DuplicatePeerInfo>>>({});
   const [duplicate, setDuplicate] = useState<any>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -253,16 +312,22 @@ export default function App() {
     try {
       const auth = createClient(normalizeServerUrl(server));
       const result: any = await auth.signIn.username({ username, password });
-      if (result.error) throw new Error(result.error.message);
+      if (result.error) {
+        const msg = result.error.message || result.error.statusText || (typeof result.error === "string" ? result.error : "");
+        throw new Error(msg || `Sign-in failed (${result.error.status || "unknown error"})`);
+      }
       const nextToken = result.data?.token;
       if (!nextToken) throw new Error("The server did not return a bearer token.");
+      const nextUser = result.data?.user;
+      if (!nextUser?.id) throw new Error("The server did not return a user profile.");
       setToken(nextToken);
-      setUser(result.data.user);
-      const sessionData = { server: normalizeServerUrl(server), token: nextToken, user: result.data.user };
+      setUser(nextUser);
+      const sessionData = { server: normalizeServerUrl(server), token: nextToken, user: nextUser };
       localStorage.setItem(SESSION_KEY, JSON.stringify(sessionData));
       window.okscrm.saveSession(sessionData).catch(() => {});
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Login failed");
+      const msg = e instanceof Error ? e.message : String(e || "");
+      setError(msg || "Sign-in failed. Check the server URL and your credentials.");
     } finally {
       setBusy(false);
     }
@@ -416,6 +481,19 @@ export default function App() {
         const peerKey = `${accountId}:${peer.peerId}`;
         const isActiveView = accountId === activeAccountRef.current;
         if (isActiveView && lastCheckedPeer.current !== peerKey) setDuplicate(null);
+        // Remember the open conversation per account so the right-rail Chat
+        // Info button always reflects the chat that is actually open.
+        setOpenChats((prev) => ({
+          ...prev,
+          [accountId]: {
+            accountId,
+            peerId: String(peer.peerId),
+            clientName: String(peer.clientName || "Telegram contact"),
+            telegramUsername: String(peer.telegramUsername || ""),
+            phoneNumber: String(peer.phoneNumber || ""),
+            detectedAt: Date.now(),
+          },
+        }));
         const result: any = await api.request("/api/leads/check-or-claim", {
           method: "POST",
           body: JSON.stringify({
@@ -428,9 +506,27 @@ export default function App() {
           })
         });
         if (result?.error) { setError(String(result.error)); return; }
+        // Update the per-account duplicate map immediately, so the Chat tab
+        // knows who owns a TAKEN conversation even before the next chat scan.
+        setDuplicatePeerInfo((prev) => {
+          const accountMap = { ...(prev[accountId] ?? {}) };
+          if (result?.isDuplicate && result?.kind !== "ACCOUNT") {
+            accountMap[String(peer.peerId)] = {
+              kind: result.kind || "OTHER_AGENT",
+              agentName: result.originalAgentName || result.lead?.claimedByAgentName || "",
+              accountLabels: (result.originalAccounts ?? []).map((a: any) => a?.label).filter(Boolean),
+              accounts: result.originalAccounts ?? [],
+              clientName: result.lead?.clientName || peer.clientName || "",
+              clientUsername: result.lead?.telegramUsername || peer.telegramUsername || "",
+            };
+          } else {
+            delete accountMap[String(peer.peerId)];
+          }
+          return { ...prev, [accountId]: accountMap };
+        });
         if (accountId === activeAccountRef.current) {
           lastCheckedPeer.current = peerKey;
-          if (result?.isDuplicate) setDuplicate(result);
+          if (result?.isDuplicate) setDuplicate({ ...result, telegramUserId: String(peer.peerId) });
           else setDuplicate(null);
           // Never open another agent's record as if it belonged to this agent.
           if (result?.lead && !(result.isDuplicate && !result.isOwnLead)) setSelectedLead(result.lead);
@@ -476,7 +572,14 @@ export default function App() {
             ).catch(() => {});
             // Surface duplicates found during chat-list scan (not only when a chat
             // is opened). Show a summary for the active account so the agent is warned.
-            const dupMap = (result?.duplicates ?? {}) as Record<string, any>;
+            const dupMap = (result?.duplicates ?? {}) as Record<string, DuplicatePeerInfo>;
+            // Mirror the map used by the Telegram badges for the Chat tab.
+            setDuplicatePeerInfo((prev) => {
+              const accountMap = { ...(prev[accountId] ?? {}) };
+              for (const scannedId of scannedIds) delete accountMap[scannedId];
+              for (const [peerId, info] of Object.entries(dupMap)) accountMap[peerId] = info;
+              return { ...prev, [accountId]: accountMap };
+            });
             const dupIds = Object.keys(dupMap);
             if (accountId === activeAccountRef.current && dupIds.length > 0) {
               const first = dupMap[dupIds[0]];
@@ -492,6 +595,7 @@ export default function App() {
                     ? (first?.clientName || "A client")
                     : `${dupIds.length} clients in this chat list`,
                   telegramUsername: first?.clientUsername || "",
+                  telegramUserId: dupIds.length === 1 ? dupIds[0] : "",
                 };
               });
             }
@@ -596,7 +700,7 @@ export default function App() {
     api?.request("/api/auth/sign-out", { method: "POST", body: "{}" }).catch(() => {});
     localStorage.removeItem(SESSION_KEY);
     window.okscrm.clearSession().catch(() => {});
-    setToken(""); setUser(null); setLeads([]); setAccounts([]); setSelectedLead(null); setStats(null); setAgents([]);
+    setToken(""); setUser(null); setLeads([]); setAccounts([]); setSelectedLead(null); setStats(null); setAgents([]); setOpenChats({}); setDuplicatePeerInfo({});
     window.okscrm.setAuthState(false).catch(() => {});
     window.okscrm.setAccounts([]).catch(() => {});
     window.okscrm.setViewBounds(null).catch(() => {});
@@ -652,7 +756,10 @@ export default function App() {
         active={active}
         activeAccount={activeAccount}
         leads={filteredLeads}
+        allLeads={leads}
         allLeadsCount={leads.length}
+        openChat={activeAccount ? openChats[activeAccount] ?? null : null}
+        openChatPeerInfo={activeAccount && openChats[activeAccount] ? duplicatePeerInfo[activeAccount]?.[openChats[activeAccount].peerId] ?? null : null}
         selectedLead={selectedLead}
         setSelectedLead={setSelectedLead}
         updateLead={updateLead}
@@ -820,7 +927,7 @@ function initials(name: string) {
   return (name.trim().slice(0, 2) || "?").toUpperCase();
 }
 
-type DrawerTab = "leads" | "profile" | "templates" | "session";
+type DrawerTab = "leads" | "profile" | "chat" | "templates" | "session";
 
 function isAccountLoggedIn(acc?: Account) {
   if (!acc) return false;
@@ -831,6 +938,95 @@ function accountDisplayName(acc?: Account) {
   if (!acc) return "New session";
   if (!isAccountLoggedIn(acc)) return "New session";
   return acc.telegramName || (acc.telegramUsername ? `@${acc.telegramUsername}` : "Telegram Connected");
+}
+
+// Resolve the Telegram accounts through which a lead was seen. Older leads only
+// store `claimedViaAccountId`, newer ones carry the full contacts list.
+function contactAccountLabels(lead: Lead, accounts: Account[]): string[] {
+  const contacts: LeadContact[] = lead.contacts?.length
+    ? lead.contacts
+    : lead.claimedViaAccountId
+      ? [{ accountId: String(lead.claimedViaAccountId) }]
+      : [];
+  const labels = contacts.map((contact) => {
+    const account = accounts.find((a) => String(a._id) === String(contact.accountId));
+    const label = account?.label || "";
+    const username = (contact.accountUsername || account?.telegramUsername || "").replace(/^@/, "");
+    const phone = contact.accountPhoneNumber || account?.phoneNumber || "";
+    return [label, username ? `@${username}` : "", phone].filter(Boolean).join(" · ");
+  });
+  return Array.from(new Set(labels.filter(Boolean)));
+}
+
+function leadAccountSummary(lead: Lead, accounts: Account[]): string {
+  const labels = contactAccountLabels(lead, accounts);
+  return labels.length ? labels.join(" / ") : "Unknown account";
+}
+
+// CRM duplicate heart with a real hover popup (the native title attribute was
+// too small and showed no account/claimer information).
+function DuplicateHeart({ lead, others, accounts }: { lead: Lead; others: Lead[]; accounts: Account[] }) {
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  const hideTimer = useRef<number | null>(null);
+  const heartRef = useRef<HTMLSpanElement | null>(null);
+
+  const open = () => {
+    if (hideTimer.current) { window.clearTimeout(hideTimer.current); hideTimer.current = null; }
+    const rect = heartRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const width = Math.min(340, window.innerWidth - 16);
+    const rows = Math.min(1 + others.length, 4);
+    const height = 52 + rows * 76;
+    let left = rect.right - width;
+    if (left < 8) left = 8;
+    if (left + width > window.innerWidth - 8) left = window.innerWidth - width - 8;
+    let top = rect.bottom + 8;
+    if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - 8);
+    setPos({ top, left });
+  };
+
+  const close = () => {
+    if (hideTimer.current) window.clearTimeout(hideTimer.current);
+    hideTimer.current = window.setTimeout(() => setPos(null), 140);
+  };
+
+  useEffect(() => () => { if (hideTimer.current) window.clearTimeout(hideTimer.current); }, []);
+
+  const rows = [lead, ...others];
+
+  return (
+    <>
+      <span
+        ref={heartRef}
+        className="dup-heart"
+        role="img"
+        aria-label="Duplicate client — hover for claimer and account"
+        onMouseEnter={open}
+        onMouseLeave={close}
+      >❤️</span>
+      {pos && createPortal(
+        <div className="lead-dup-pop" style={{ top: pos.top, left: pos.left }} role="tooltip" onMouseEnter={open} onMouseLeave={close}>
+          <div className="lead-dup-pop-head">
+            <span>❤ Duplicate client</span>
+            <small>Same Telegram ID, username or phone number</small>
+          </div>
+          <div className="lead-dup-pop-list">
+            {rows.map((row, index) => (
+              <div key={row._id} className={`lead-dup-pop-row ${index === 0 ? "self" : ""}`}>
+                <div className="lead-dup-pop-name">
+                  <b>{row.clientName}</b>
+                  {index === 0 && <em>this lead</em>}
+                </div>
+                <div className="lead-dup-pop-meta"><Shield size={12} /> Claimed by <b>{row.claimedByAgentName || "Unknown"}</b></div>
+                <div className="lead-dup-pop-meta"><Globe size={12} /> Account <b>{leadAccountSummary(row, accounts)}</b></div>
+              </div>
+            ))}
+          </div>
+        </div>,
+        document.body
+      )}
+    </>
+  );
 }
 
 function UpdateActionButton({
@@ -881,7 +1077,10 @@ function AgentWorkspace(props: {
   active?: Account;
   activeAccount: string;
   leads: Lead[];
+  allLeads: Lead[];
   allLeadsCount: number;
+  openChat: OpenChat | null;
+  openChatPeerInfo: DuplicatePeerInfo | null;
   selectedLead: Lead | null;
   setSelectedLead: (l: Lead | null) => void;
   updateLead: (field: string, value: string | boolean) => void;
@@ -909,7 +1108,7 @@ function AgentWorkspace(props: {
   onInstallUpdate: () => void;
 }) {
   const {
-    user, accounts, active, activeAccount, leads, allLeadsCount, selectedLead, setSelectedLead,
+    user, accounts, active, activeAccount, leads, allLeads, allLeadsCount, openChat, openChatPeerInfo, selectedLead, setSelectedLead,
     updateLead, templates, onAddTemplate, query, setQuery, muted, onToggleMute,
     duplicate, onDismissDuplicate, onShowAccountDuplicate, error, onDismissError, notice, onDismissNotice, onRefresh, onActivate, onSignOut,
     onAddAccount,
@@ -946,6 +1145,7 @@ function AgentWorkspace(props: {
   const [addingTemplate, setAddingTemplate] = useState(false);
   const [templateDraft, setTemplateDraft] = useState({ title: "", content: "" });
   const [sunOn, setSunOn] = useState<Record<string, boolean>>({});
+  const [unreadByAccount, setUnreadByAccount] = useState<Record<string, number>>({});
   const [savedPing, setSavedPing] = useState(false);
   const [translationEnabled, setTranslationEnabled] = useState<boolean>(() => localStorage.getItem("okscrm_translate_auto") !== "0");
   const [translationLang, setTranslationLang] = useState<string>(() => localStorage.getItem("okscrm_translate_lang") || "en");
@@ -965,8 +1165,48 @@ function AgentWorkspace(props: {
     const off = window.okscrm.on("tg:session-state", (payload: any) => {
       if (!payload?.accountId) return;
       setSunOn((prev) => ({ ...prev, [payload.accountId]: !!payload.enabled }));
+      if (!payload.enabled) {
+        setUnreadByAccount((prev) => {
+          if (!(payload.accountId in prev)) return prev;
+          const next = { ...prev };
+          delete next[payload.accountId];
+          return next;
+        });
+      }
     });
     return off;
+  }, []);
+
+  // Per-session unread label. The main process tracks each Telegram account's
+  // unread count from its web client title, so sessions that are not currently
+  // open still get a badge when a new message arrives.
+  useEffect(() => {
+    let alive = true;
+    window.okscrm.getUnreadCounts?.().then((counts) => {
+      if (!alive || !counts || typeof counts !== "object") return;
+      const next: Record<string, number> = {};
+      for (const [id, value] of Object.entries(counts)) {
+        const count = Math.max(0, Math.floor(Number(value) || 0));
+        if (count > 0) next[String(id)] = count;
+      }
+      setUnreadByAccount(next);
+    }).catch(() => {});
+    const off = window.okscrm.on("tg:account-unread", (payload: any) => {
+      if (!payload?.accountId) return;
+      const accountId = String(payload.accountId);
+      const count = Math.max(0, Math.floor(Number(payload.count) || 0));
+      setUnreadByAccount((prev) => {
+        if (count <= 0) {
+          if (!(accountId in prev)) return prev;
+          const next = { ...prev };
+          delete next[accountId];
+          return next;
+        }
+        if (prev[accountId] === count) return prev;
+        return { ...prev, [accountId]: count };
+      });
+    });
+    return () => { alive = false; off?.(); };
   }, []);
 
   useEffect(() => {
@@ -1027,7 +1267,9 @@ function AgentWorkspace(props: {
   }, [accounts.length, sidebarCollapsed, drawerOpen, drawerTab, duplicate]);
 
   useEffect(() => {
-    if (selectedLead) setDrawerTab("profile");
+    if (!selectedLead) return;
+    // Keep the live Chat Info tab open when a new conversation is detected.
+    setDrawerTab((tab) => (tab === "chat" ? tab : "profile"));
   }, [selectedLead?._id]);
 
   const groupAccounts = useMemo(() => {
@@ -1040,27 +1282,66 @@ function AgentWorkspace(props: {
     return leads.filter((l) => l.leadStage === stageFilter);
   }, [leads, stageFilter]);
 
-  const duplicateLeadIds = useMemo(() => {
-    // A client may appear under more than one id (e.g. the same phone number
-    // reached through different Telegram accounts), so index every stable
-    // identity field instead of falling back to a single one.
-    const index = new Map<string, Set<string>>();
-    const add = (key: string, leadId: string) => {
-      const ids = index.get(key) ?? new Set<string>();
-      ids.add(leadId);
-      index.set(key, ids);
+  // Every stable identity field is indexed across all leads (not just the
+  // filtered list) so duplicate hearts stay correct while searching.
+  const duplicateGroups = useMemo(() => {
+    const index = new Map<string, Map<string, Lead>>();
+    const add = (key: string, lead: Lead) => {
+      const leadsById = index.get(key) ?? new Map<string, Lead>();
+      leadsById.set(lead._id, lead);
+      index.set(key, leadsById);
     };
-    for (const l of leads) {
-      if (l.telegramUserId) add(`tg:${l.telegramUserId}`, l._id);
+    for (const l of allLeads) {
+      if (l.telegramUserId) add(`tg:${l.telegramUserId}`, l);
       const username = (l.telegramUsername || "").trim().replace(/^@/, "").toLowerCase();
-      if (username) add(`username:${username}`, l._id);
+      if (username) add(`username:${username}`, l);
       const phone = (l.phoneNumber || "").replace(/\D/g, "");
-      if (phone.length >= 7) add(`phone:${phone}`, l._id);
+      if (phone.length >= 7) add(`phone:${phone}`, l);
     }
-    const out = new Set<string>();
-    for (const ids of index.values()) if (ids.size > 1) ids.forEach((id) => out.add(id));
-    return out;
-  }, [leads]);
+    const groups = new Map<string, Lead[]>();
+    for (const leadsById of index.values()) {
+      if (leadsById.size < 2) continue;
+      const group = Array.from(leadsById.values());
+      for (const lead of group) groups.set(lead._id, group.filter((other) => other._id !== lead._id));
+    }
+    return groups;
+  }, [allLeads]);
+
+  const duplicateLeadIds = useMemo(() => new Set(duplicateGroups.keys()), [duplicateGroups]);
+
+  // The lead record that matches the conversation currently open in Telegram.
+  const openChatLead = useMemo(() => {
+    if (!openChat) return null;
+    const direct = allLeads.find((l) => l.telegramUserId && l.telegramUserId === openChat.peerId);
+    if (direct) return direct;
+    const username = (openChat.telegramUsername || "").trim().replace(/^@/, "").toLowerCase();
+    if (username) {
+      const byUsername = allLeads.find((l) => (l.telegramUsername || "").trim().replace(/^@/, "").toLowerCase() === username);
+      if (byUsername) return byUsername;
+    }
+    const phone = (openChat.phoneNumber || "").replace(/\D/g, "");
+    if (phone.length >= 7) {
+      const byPhone = allLeads.find((l) => (l.phoneNumber || "").replace(/\D/g, "") === phone);
+      if (byPhone) return byPhone;
+    }
+    return null;
+  }, [allLeads, openChat]);
+
+  // For chats claimed by another agent the lead is intentionally not in this
+  // agent's list, but check-or-claim still reports who owns it.
+  const openChatNotice = useMemo(() => {
+    if (!openChat || !duplicate || duplicate.kind !== "OTHER_AGENT") return null;
+    const ownerPeers = [duplicate?.lead?.telegramUserId, duplicate?.telegramUserId]
+      .filter((id: unknown) => !!id)
+      .map((id: unknown) => String(id));
+    if (!ownerPeers.length || !ownerPeers.includes(String(openChat.peerId))) return null;
+    return duplicate;
+  }, [duplicate, openChat]);
+
+  const openChatFallbackName = openChat?.clientName && openChat.clientName !== "Telegram contact" ? openChat.clientName : "";
+  const openChatName = openChatLead?.clientName || openChatPeerInfo?.clientName || openChatFallbackName || "Telegram contact";
+  const openChatUsername = (openChatLead?.telegramUsername || openChatPeerInfo?.clientUsername || openChat?.telegramUsername || "").replace(/^@/, "");
+  const openChatPhone = openChatLead?.phoneNumber || openChat?.phoneNumber || "";
 
   function handleCreateGroup(e: React.FormEvent) {
     e.preventDefault();
@@ -1238,6 +1519,8 @@ function AgentWorkspace(props: {
               const loggedIn = isAccountLoggedIn(acc);
               const effectiveOnline = sessionOn && acc.status === "ONLINE";
               const displayName = accountDisplayName(acc);
+              const unreadCount = unreadByAccount[acc._id] ?? 0;
+              const unreadLabel = unreadCount > 99 ? "99+" : String(unreadCount);
               const subline = loggedIn
                 ? (acc.telegramUsername ? `@${acc.telegramUsername}` : (acc.phoneNumber || "Connected"))
                 : "Not connected";
@@ -1256,11 +1539,27 @@ function AgentWorkspace(props: {
                       ? <img src={acc.profilePhoto} alt={displayName} className="agent-acc-photo" />
                       : <span>{loggedIn ? initials(displayName) : "NS"}</span>}
                     <i className={`agent-acc-status ${effectiveOnline ? "online" : "offline"}`} />
+                    {sidebarCollapsed && unreadCount > 0 && (
+                      <span
+                        className="agent-acc-unread-dot"
+                        title={`${unreadCount} unread message${unreadCount === 1 ? "" : "s"}`}
+                        aria-label={`${unreadCount} unread messages`}
+                      />
+                    )}
                   </div>
                   {!sidebarCollapsed && (
                     <>
                       <div className="agent-acc-info">
-                        <b>{displayName}</b>
+                        <div className="agent-acc-name-row">
+                          <b>{displayName}</b>
+                          {unreadCount > 0 && (
+                            <span
+                              className="agent-acc-unread"
+                              title={`${unreadCount} unread message${unreadCount === 1 ? "" : "s"}`}
+                              aria-label={`${unreadCount} unread messages`}
+                            >{unreadLabel}</span>
+                          )}
+                        </div>
                         <small>{subline}</small>
                         {acc.duplicateOf && (
                           <span
@@ -1430,7 +1729,9 @@ function AgentWorkspace(props: {
                           <div className="tg-lead-top">
                             <b className={duplicateLeadIds.has(lead._id) ? "dup-name" : ""}>
                               {lead.clientName}
-                              {duplicateLeadIds.has(lead._id) && <span className="dup-heart" title="Duplicate client (same Telegram ID, username or phone)">❤️</span>}
+                              {duplicateLeadIds.has(lead._id) && (
+                                <DuplicateHeart lead={lead} others={duplicateGroups.get(lead._id) ?? []} accounts={accounts} />
+                              )}
                             </b>
                             <span>{new Date(lead.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
                           </div>
@@ -1452,6 +1753,121 @@ function AgentWorkspace(props: {
               </div>
             )}
 
+            {drawerTab === "chat" && (
+              <div className="drawer-view chat-info-view">
+                <div className="drawer-header">
+                  <b>Chat Info</b>
+                  {openChat && <span className="chat-live-pill"><i /> Live</span>}
+                </div>
+                {openChat ? (
+                  <div className="profile-scroll">
+                    <div className="profile-hero-card chat-hero">
+                      <div className="profile-avatar-lg" style={{ background: pickColor(openChatName) }}>
+                        {initials(openChatName)}
+                      </div>
+                      <h3>{openChatName}</h3>
+                      <p>
+                        {openChatUsername
+                          ? `@${openChatUsername}`
+                          : openChatPhone || `ID ${openChat.peerId}`}
+                      </p>
+                      {openChatLead && <span className={`stage-pill ${stageTone[openChatLead.leadStage] || ""}`}>{openChatLead.leadStage}</span>}
+                    </div>
+
+                    {openChatPeerInfo && !openChatLead && openChatPeerInfo.kind !== "NONE" && (
+                      <div className={`chat-dup-warning ${openChatPeerInfo.kind === "SAME_AGENT_OTHER_ACCOUNT" ? "same" : ""}`}>
+                        <Shield size={16} />
+                        <div>
+                          <b>{openChatPeerInfo.kind === "SAME_AGENT_OTHER_ACCOUNT" ? "Already contacted from your other account" : "Claimed by another agent"}</b>
+                          <span>Agent: <strong>{openChatPeerInfo.agentName || (openChatPeerInfo.kind === "SAME_AGENT_OTHER_ACCOUNT" ? user.name : "Another agent")}</strong></span>
+                          <span>Account: <strong>{duplicatePeerAccountText(openChatPeerInfo)}</strong></span>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="profile-group-card">
+                      <div className="chat-info-title">Telegram chat</div>
+                      <div className="session-kv"><span>Telegram ID</span><b>{openChat.peerId}</b></div>
+                      <div className="session-kv"><span>Username</span><b>{openChatUsername ? `@${openChatUsername}` : "Not shared"}</b></div>
+                      <div className="session-kv"><span>Phone number</span><b>{openChatPhone || "Not shared"}</b></div>
+                      <div className="session-kv"><span>Opened in</span><b>{active ? `${active.label} · ${accountDisplayName(active)}` : "No account"}</b></div>
+                    </div>
+
+                    <div className="profile-group-card">
+                      <div className="chat-info-title">CRM record</div>
+                      {openChatLead ? (
+                        <>
+                          <div className="session-kv"><span>Claimed by</span><b>{openChatLead.claimedByAgentName || "Unknown agent"}</b></div>
+                          <div className="session-kv"><span>Account</span><b>{leadAccountSummary(openChatLead, accounts)}</b></div>
+                          <div className="session-kv"><span>Stage</span><b>{openChatLead.leadStage}</b></div>
+                          <div className="session-kv"><span>Location</span><b>{openChatLead.preferredLocation || "—"}</b></div>
+                          <div className="session-kv"><span>Chosen ID</span><b>{openChatLead.chosenId || "—"}</b></div>
+                          <div className="session-kv"><span>Last update</span><b>{new Date(openChatLead.updatedAt).toLocaleString()}</b></div>
+                        </>
+                      ) : openChatPeerInfo ? (
+                        <>
+                          <div className="session-kv"><span>Status</span><b>{openChatPeerInfo.kind === "SAME_AGENT_OTHER_ACCOUNT" ? "In your other account" : "TAKEN by another agent"}</b></div>
+                          <div className="session-kv"><span>Claimed by</span><b>{openChatPeerInfo.agentName || (openChatPeerInfo.kind === "SAME_AGENT_OTHER_ACCOUNT" ? user.name : "Another agent")}</b></div>
+                          <div className="session-kv"><span>Account</span><b>{duplicatePeerAccountText(openChatPeerInfo)}</b></div>
+                        </>
+                      ) : openChatNotice ? (
+                        <>
+                          <div className="session-kv"><span>Claimed by</span><b>{openChatNotice.originalAgentName || openChatNotice.lead?.claimedByAgentName || "Another agent"}</b></div>
+                          <div className="session-kv">
+                            <span>Account</span>
+                            <b>
+                              {(openChatNotice.originalAccounts ?? []).length
+                                ? openChatNotice.originalAccounts.map((a: any) => describeAccount(a)).join(" / ")
+                                : "Unknown account"}
+                            </b>
+                          </div>
+                          <div className="session-kv"><span>Stage</span><b>{openChatNotice.lead?.leadStage || "—"}</b></div>
+                        </>
+                      ) : (
+                        <p className="tg-hint">No CRM lead is linked to this chat yet. It will appear after the first message or when the chat is claimed.</p>
+                      )}
+                    </div>
+
+                    {openChatLead && duplicateLeadIds.has(openChatLead._id) && (
+                      <div className="chat-dup-warning">
+                        <Shield size={16} />
+                        <div>
+                          <b>Duplicate client</b>
+                          This client also exists in {(duplicateGroups.get(openChatLead._id) ?? []).length} other lead record(s)
+                          {(duplicateGroups.get(openChatLead._id) ?? []).some((l) => l.claimedByAgentName)
+                            ? ` — claimed by ${Array.from(new Set((duplicateGroups.get(openChatLead._id) ?? []).map((l) => l.claimedByAgentName).filter(Boolean))).join(", ")}`
+                            : ""}.
+                        </div>
+                      </div>
+                    )}
+
+                    {openChatLead?.notes && (
+                      <div className="profile-group-card">
+                        <div className="chat-info-title">Notes</div>
+                        <p className="chat-info-notes">{openChatLead.notes}</p>
+                      </div>
+                    )}
+
+                    {openChatLead && (
+                      <button
+                        className="agent-tg-blue-btn"
+                        style={{ width: "100%" }}
+                        onClick={() => { setSelectedLead(openChatLead); setDrawerTab("profile"); }}
+                      >
+                        Open full lead profile
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="drawer-empty">
+                    <MessageSquareText size={28} />
+                    <b>No chat open</b>
+                    <p>Open a conversation in Telegram and its details will appear here.</p>
+                  </div>
+                )}
+              </div>
+            )}
+
             {drawerTab === "profile" && (
               <div className="drawer-view profile-view">
                 <div className="drawer-header">
@@ -1470,7 +1886,9 @@ function AgentWorkspace(props: {
                       </div>
                       <h3 className={duplicateLeadIds.has(selectedLead._id) ? "dup-name" : ""}>
                         {selectedLead.clientName}
-                        {duplicateLeadIds.has(selectedLead._id) && <span className="dup-heart" title="Duplicate client (same Telegram ID, username or phone)">❤️</span>}
+                        {duplicateLeadIds.has(selectedLead._id) && (
+                          <DuplicateHeart lead={selectedLead} others={duplicateGroups.get(selectedLead._id) ?? []} accounts={accounts} />
+                        )}
                       </h3>
                       <p>{selectedLead.telegramUsername ? `@${selectedLead.telegramUsername}` : selectedLead.phoneNumber || "Telegram contact"}</p>
                     </div>
@@ -1677,6 +2095,15 @@ function AgentWorkspace(props: {
           >
             {drawerOpen ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}
             <span>{drawerOpen ? "Expand" : "Panel"}</span>
+          </button>
+
+          <button
+            className={`tool-rail-btn ${drawerOpen && drawerTab === "chat" ? "active" : ""}`}
+            onClick={() => openTab("chat")}
+            title="Details of the currently open Telegram chat"
+          >
+            <div className="tool-icon-wrap"><Info size={17} /></div>
+            <span>Chat</span>
           </button>
 
           <button className={`tool-rail-btn ${drawerOpen && drawerTab === "leads" ? "active" : ""}`} onClick={() => openTab("leads")}>

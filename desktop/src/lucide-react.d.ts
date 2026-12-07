@@ -14,6 +14,7 @@ declare module "lucide-react" {
   export const CircleDot: LucideIcon;
   export const FileText: LucideIcon;
   export const Globe: LucideIcon;
+  export const Info: LucideIcon;
   export const Languages: LucideIcon;
   export const LayoutDashboard: LucideIcon;
   export const LogOut: LucideIcon;
