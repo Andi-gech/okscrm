@@ -2055,9 +2055,9 @@ function AgentWorkspace(props: {
                       style={{ width: "100%", marginTop: 10 }}
                       onClick={() => setTranslationEnabled((v) => !v)}
                     >
-                      {translationEnabled ? "Auto-translate: On" : "Auto-translate: Off"}
+                      {translationEnabled ? "Translate button: On" : "Translate button: Off"}
                     </button>
-                    <p className="tg-hint" style={{ marginTop: 10 }}>Incoming messages are translated automatically, in real time, as they arrive in every Telegram session. No button needed.</p>
+                    <p className="tg-hint" style={{ marginTop: 10 }}>A Translate button appears under messages. Click it to translate only the messages you want.</p>
 
                     <div style={{ borderTop: "1px solid rgba(255,255,255,0.08)", marginTop: 14, paddingTop: 14 }}>
                       <label className="tg-field">

@@ -1006,12 +1006,64 @@ function extractTranslatedText(data: any): string {
 
 type TranslateResult = { text: string; error?: string };
 
+// Provider cooldowns prevent hammering endpoints that are rate-limited/blocked.
+const translateCooldownUntil = new Map<string, number>();
+
+function translateCooldownKey(name: string) {
+  return name.toLowerCase().includes("mymemory") ? "mymemory"
+    : name.toLowerCase().includes("lingva") ? "lingva"
+    : "google";
+}
+
+function markTranslateCooldown(name: string, status: number, detail: string) {
+  const key = translateCooldownKey(name);
+  const lower = detail.toLowerCase();
+  const quota = /quota|too many|rate|limit|429|403|captcha|just a moment|unusual traffic/.test(lower) || status === 429 || status === 403;
+  if (!quota) return;
+  const ms = /all available free translations|next available in/i.test(lower) ? 30 * 60_000
+    : status === 429 ? 90_000
+    : status === 403 ? 5 * 60_000
+    : 60_000;
+  const until = Date.now() + ms;
+  const prev = translateCooldownUntil.get(key) || 0;
+  if (until > prev) translateCooldownUntil.set(key, until);
+}
+
+function translateCooldownReason(): string | null {
+  const now = Date.now();
+  const active = [...translateCooldownUntil.entries()].filter(([, until]) => until > now);
+  if (!active.length) return null;
+  if (active.length >= 2) return "Translation providers are rate-limited right now. Try again in a minute.";
+  const [key, until] = active[0];
+  const secs = Math.max(5, Math.ceil((until - now) / 1000));
+  const label = key === "mymemory" ? "MyMemory" : key === "lingva" ? "Lingva" : "Google";
+  return `${label} translation limit reached. Try again in ${secs < 60 ? `${secs}s` : `${Math.ceil(secs / 60)} min`}.`;
+}
+
+function sanitizeTranslateDetail(value: string): string {
+  const text = String(value || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return "";
+  if (/all available free translations for today/i.test(text)) return "daily quota reached";
+  if (/just a moment/i.test(text) || /cloudflare/i.test(text)) return "blocked by anti-bot protection";
+  if (/too many requests/i.test(text)) return "too many requests";
+  return text.slice(0, 120);
+}
+
 async function doTranslateOnce(text: string, targetLang: string): Promise<TranslateResult> {
   const q = encodeURIComponent(text);
   const tl = encodeURIComponent(targetLang);
   const errors: string[] = [];
 
   const tryJsonEndpoint = async (name: string, url: string, pick: (data: any) => string) => {
+    const key = translateCooldownKey(name);
+    const until = translateCooldownUntil.get(key) || 0;
+    if (Date.now() < until) {
+      errors.push(`${name}: cooling down`);
+      return "";
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10000);
     try {
@@ -1024,11 +1076,13 @@ async function doTranslateOnce(text: string, targetLang: string): Promise<Transl
       });
       const body = await res.text();
       if (!res.ok) {
-        const detail = body ? body.slice(0, 160).replace(/\s+/g, " ").trim() : "";
-        errors.push(`${name}: HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}${detail ? `: ${detail}` : ""}`);
+        const detail = sanitizeTranslateDetail(body);
+        markTranslateCooldown(name, res.status, `${res.status} ${detail} ${body.slice(0, 120)}`);
+        errors.push(`${name}: HTTP ${res.status}${detail ? ` (${detail})` : ""}`);
         return "";
       }
       if (!body || body.trim().startsWith("<")) {
+        markTranslateCooldown(name, res.status, "html response");
         errors.push(`${name}: non-JSON response`);
         return "";
       }
@@ -1039,17 +1093,18 @@ async function doTranslateOnce(text: string, targetLang: string): Promise<Transl
       errors.push(`${name}: empty result`);
       return "";
     } catch (e: any) {
-      errors.push(`${name}: ${String(e?.message || e)}`);
+      const msg = String(e?.message || e);
+      errors.push(`${name}: ${sanitizeTranslateDetail(msg) || "request failed"}`);
       return "";
     } finally {
       clearTimeout(timer);
     }
   };
 
-  // 1) Google (direct)
+  // 1) Google (direct) - several endpoint shapes because public endpoints are flaky.
   const googleEndpoints = [
     ["Google", `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${q}`],
-    ["Google", `https://translate.google.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${q}`],
+    ["Google", `https://translate.google.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&dj=1&q=${q}`],
     ["Google", `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${tl}&q=${q}`],
   ] as const;
   for (const [name, url] of googleEndpoints) {
@@ -1064,17 +1119,23 @@ async function doTranslateOnce(text: string, targetLang: string): Promise<Transl
     const text = String(data?.responseData?.translatedText || "").trim();
     if (!text) return "";
     // MyMemory sometimes returns quota/error messages as the "translation".
-    if (/MYMEMORY WARNING|QUERY LENGTH LIMIT|PLEASE SELECT TWO DISTINCT LANGUAGES|INVALID TARGET LANGUAGE/i.test(text)) return "";
+    if (/MYMEMORY WARNING|QUERY LENGTH LIMIT|PLEASE SELECT TWO DISTINCT LANGUAGES|INVALID TARGET LANGUAGE/i.test(text)) {
+      markTranslateCooldown("MyMemory", 429, text);
+      return "";
+    }
     return text;
   });
   if (myMemory) return { text: myMemory };
 
-  // 3) Lingva public instance fallback (Google-backed frontend, but different endpoint)
-  const lingvaUrl = `https://lingva.ml/api/v1/auto/${tl}/${q}`;
-  const lingva = await tryJsonEndpoint("Lingva", lingvaUrl, (data: any) => String(data?.translation || "").trim());
-  if (lingva) return { text: lingva };
+  // 3) Lingva public instances fallback (Google-backed frontend, different endpoints)
+  const lingvaInstances = ["https://lingva.ml", "https://lingva.lunar.icu", "https://translate.plausibility.cloud"];
+  for (const base of lingvaInstances) {
+    const lingva = await tryJsonEndpoint("Lingva", `${base}/api/v1/auto/${tl}/${q}`, (data: any) => String(data?.translation || "").trim());
+    if (lingva) return { text: lingva };
+  }
 
-  const error = errors.filter(Boolean).slice(-3).join(" | ") || "Translation failed";
+  const cooldownReason = translateCooldownReason();
+  const error = cooldownReason || errors.filter(Boolean).slice(-2).join(" | ") || "Translation unavailable right now. Try again later.";
   console.log("[tg:translate] failed", targetLang, error, "text:", text.slice(0, 40));
   return { text: "", error };
 }

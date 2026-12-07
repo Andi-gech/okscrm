@@ -614,6 +614,24 @@ function ensureTranslationStyle() {
       color: inherit;
     }
     .okscrm-translation-retry:hover { background: rgba(var(--primary-color-rgb, 51,144,236), 0.2); }
+    .okscrm-translate-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin-top: 6px;
+      border: 0;
+      border-radius: 6px;
+      padding: 3px 8px;
+      font: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      background: rgba(var(--primary-color-rgb, 51,144,236), 0.10);
+      color: rgb(var(--primary-color-rgb, 51,144,236));
+      line-height: 1.2;
+    }
+    .okscrm-translate-btn:hover { background: rgba(var(--primary-color-rgb, 51,144,236), 0.18); }
+    .okscrm-translate-btn[disabled] { opacity: 0.6; cursor: default; }
     .bubble .okscrm-translation, .bubble-content .okscrm-translation, .message .okscrm-translation { max-width: 100%; min-width: 0; overflow: visible; }
   `;
 }
@@ -632,16 +650,11 @@ function isOutgoingMessage(message: Element): boolean {
 }
 
 function removeTranslationOverlays() {
-  document.querySelectorAll(".okscrm-translation").forEach((node) => node.remove());
+  document.querySelectorAll(".okscrm-translation, .okscrm-translate-btn").forEach((node) => node.remove());
   translatedNodes = new WeakSet<Element>();
   translationPending.clear();
   translatingIds.clear();
   translationGeneration += 1;
-  if (translationObserver) {
-    translationObserver.disconnect();
-    translationObserver = null;
-  }
-  translationObserverRoot = null;
 }
 
 function getMessageTextEl(message: Element): HTMLElement | null {
@@ -681,8 +694,43 @@ function retryNotDue(message: Element): boolean {
   return !!state && state.at > Date.now();
 }
 
+function ensureTranslateButton(message: Element) {
+  if (!translationActive()) return;
+  if (isDateOrServiceBubble(message)) return;
+  if (message.querySelector(".okscrm-translate-btn") || message.querySelector(".okscrm-translation")) return;
+  const textEl = getMessageTextEl(message);
+  if (!textEl) return;
+  const clone = textEl.cloneNode(true) as HTMLElement;
+  clone.querySelectorAll(".time, .time-inner, .transcribed-text, .reactions, .reply-markup, .okscrm-translation, .okscrm-translate-btn").forEach((n) => n.remove());
+  const raw = (clone.innerText || clone.textContent || "").trim();
+  if (!raw || raw.length < 2 || raw.length > 4000) return;
+  ensureTranslationStyle();
+  const host = textEl.closest(".bubble-content") || textEl.closest(".message") || message;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "okscrm-translate-btn";
+  btn.textContent = "Translate";
+  btn.title = `Translate to ${translationLang}`;
+  btn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    btn.disabled = true;
+    btn.textContent = "Translating...";
+    void translateMessageNode(message, true).finally(() => {
+      const overlay = message.querySelector<HTMLElement>(".okscrm-translation");
+      if (overlay?.dataset.state === "done" || overlay?.dataset.state === "error") {
+        btn.remove();
+      } else {
+        btn.disabled = false;
+        btn.textContent = "Translate";
+      }
+    });
+  });
+  host.appendChild(btn);
+}
+
 let translateDebugCount = 0;
-async function translateMessageNode(message: Element) {
+async function translateMessageNode(message: Element, manual = false) {
   if (!translationActive()) { log("translate-inactive"); return; }
   if (isDateOrServiceBubble(message)) { translatedNodes.add(message); return; }
   if (retryNotDue(message)) { log("translate-retry-not-due", { mid: message.getAttribute("data-mid") }); return; }
@@ -781,7 +829,6 @@ async function translateMessageNode(message: Element) {
 }
 
 let translationSweepTimer: number | null = null;
-let translationObserver: IntersectionObserver | null = null;
 const translationPending = new Set<Element>();
 let translationRunning = false;
 
@@ -789,102 +836,32 @@ async function runTranslationQueue() {
   if (translationRunning || !translationActive()) return;
   translationRunning = true;
   try {
-    const concurrency = 4;
-    const workers: Promise<void>[] = [];
-    const runWorker = async () => {
-      while (translationActive() && translationPending.size) {
-        // Newest message first so a fresh incoming message is translated before
-        // any backlog of older history.
-        let next: Element | undefined;
-        for (const el of translationPending) next = el;
-        if (!next) break;
-        translationPending.delete(next);
-        await translateMessageNode(next);
-      }
-    };
-    for (let i = 0; i < concurrency; i++) workers.push(runWorker());
-    await Promise.all(workers);
+    while (translationActive() && translationPending.size) {
+      let next: Element | undefined;
+      for (const el of translationPending) next = el;
+      if (!next) break;
+      translationPending.delete(next);
+      await translateMessageNode(next);
+    }
   } finally {
     translationRunning = false;
     if (translationActive() && translationPending.size) void runTranslationQueue();
   }
 }
 
-let translationObserverRoot: Element | null = null;
-function ensureTranslationObserver() {
-  const root = document.querySelector(".bubbles-inner, .bubbles, #column-center .scrollable, .scrollable-y") || null;
-  if (translationObserver && translationObserverRoot === root) return translationObserver;
-  if (translationObserver) { translationObserver.disconnect(); translationObserver = null; }
-  translationObserverRoot = root;
-  translationObserver = new IntersectionObserver((entries) => {
-    let queued = 0;
-    for (const entry of entries) {
-      if (!entry.isIntersecting) continue;
-      const el = entry.target;
-      translationObserver?.unobserve(el);
-      if (translationActive() && !translatedNodes.has(el)) {
-        translationPending.add(el);
-        queued++;
-      }
-    }
-    if (queued) void runTranslationQueue();
-  }, { root: root as Element | null, rootMargin: "400px 0px", threshold: 0.01 });
-  return translationObserver;
-}
-
-let lastTranslateLog = 0;
 async function translateVisibleMessages() {
-  if (!translationActive()) return;
-  if (document.hidden) return;
+  if (!translationActive() || document.hidden) return;
   // Only ever look at the conversation that is currently open.
   const chatRoot = document.querySelector(".bubbles, .bubbles-inner, #column-center .chat, #column-center, .column-center");
-  if (!chatRoot) {
-    const now = Date.now();
-    if (now - lastTranslateLog > 5000) { lastTranslateLog = now; log("translate-no-chatRoot", { peer: activePeer(), hash: location.hash }); }
-    return;
-  }
-  const peer = activePeer();
-  if (!peer) {
-    // Some Telegram Web K routes don't match our hash pattern; if a chat is
-    // visibly open, translate it anyway instead of doing nothing.
-    const hasMessages = !!chatRoot.querySelector("[data-mid], [data-message-id]");
-    if (!hasMessages) {
-      const now = Date.now();
-      if (now - lastTranslateLog > 5000) { lastTranslateLog = now; log("translate-no-peer", { hash: location.hash, href: location.href }); }
-      return;
+  if (!chatRoot) return;
+  const messages = Array.from(chatRoot.querySelectorAll("[data-mid], [data-message-id]"));
+  for (const msg of messages) {
+    // If Telegram re-rendered and dropped our overlay/button, allow re-add.
+    if (translatedNodes.has(msg) && !msg.querySelector(".okscrm-translation") && !msg.querySelector(".okscrm-translate-btn")) {
+      translatedNodes.delete(msg);
     }
+    ensureTranslateButton(msg);
   }
-  const obs = ensureTranslationObserver();
-  const rawAll = Array.from(chatRoot.querySelectorAll("[data-mid], [data-message-id]"));
-  // Translated nodes are rechecked cheaply for edits; everything else is queued.
-  // If Telegram re-rendered a bubble and dropped our overlay, re-translate it.
-  const all = rawAll.filter((m) => {
-    if (isDateOrServiceBubble(m) || retryNotDue(m)) return false;
-    if (!translatedNodes.has(m)) return true;
-    return !m.querySelector(".okscrm-translation");
-  });
-  const now = Date.now();
-  if (now - lastTranslateLog > 5000) {
-    lastTranslateLog = now;
-    log("translate-scan", { peer: activePeer(), raw: rawAll.length, eligible: all.length, pending: translationPending.size, hash: location.hash });
-  }
-  if (!all.length) return;
-  const viewportBottom = window.innerHeight + 400;
-  let added = 0, observed = 0;
-  for (const msg of all) {
-    // Translate what is on screen right away; lazily observe the rest.
-    const rect = msg.getBoundingClientRect();
-    if (rect.bottom >= -400 && rect.top <= viewportBottom) {
-      translationPending.add(msg);
-      added++;
-    } else {
-      obs.observe(msg);
-      observed++;
-    }
-  }
-  const now2 = Date.now();
-  if (now2 - lastTranslateLog < 1000 || added + observed > 0) log("translate-queue", { added, observed, pending: translationPending.size, vh: window.innerHeight });
-  if (translationPending.size) void runTranslationQueue();
 }
 
 function translateOpenChatSoon() {
@@ -907,37 +884,29 @@ function scheduleTranslationSweep() {
   }, 60);
 }
 
-// Realtime path: translate a message the moment Telegram adds (or edits) it,
-// without waiting for the debounced sweep.
+// Realtime path: add a Translate button when Telegram adds/renders messages.
 function translateAddedNodes(mutations: MutationRecord[]) {
   if (!translationActive()) return;
-  if (!activePeer()) {
-    const chatRoot = document.querySelector(".bubbles, .bubbles-inner, #column-center .chat, #column-center, .column-center");
-    if (!chatRoot || !chatRoot.querySelector("[data-mid], [data-message-id]")) return;
-  }
-  let queued = false;
+  let changed = false;
   for (const mutation of mutations) {
     const targets: Node[] = Array.from(mutation.addedNodes);
     if (mutation.type === "characterData") targets.push(mutation.target);
     for (const node of targets) {
       const el = node instanceof Element ? node : node.parentElement;
-      if (!el || el.closest(".okscrm-translation")) continue;
+      if (!el || el.closest(".okscrm-translation") || el.closest(".okscrm-translate-btn")) continue;
       const found = new Set<Element>();
       const owner = el.closest("[data-mid], [data-message-id]");
       if (owner) found.add(owner);
       el.querySelectorAll("[data-mid], [data-message-id]").forEach((m) => found.add(m));
       for (const m of found) {
         if (isDateOrServiceBubble(m)) continue;
-        // A re-render or edit inside an already translated bubble must be rechecked.
         if (translatedNodes.has(m) && !m.querySelector(".okscrm-translation")) translatedNodes.delete(m);
-        else if (translatedNodes.has(m) && !mutation.addedNodes.length && mutation.type !== "characterData") continue;
-        retryState.delete(m);
-        translationPending.add(m);
-        queued = true;
+        ensureTranslateButton(m);
+        changed = true;
       }
     }
   }
-  if (queued) void runTranslationQueue();
+  if (changed) scheduleTranslationSweep();
 }
 
 function scanNewMessages() {
@@ -1071,7 +1040,6 @@ ipcRenderer.on("tg:translation-settings", (_event, settings: any) => {
     translateOpenChatSoon();
   } else {
     translationPending.clear();
-    if (translationObserver) { translationObserver.disconnect(); translationObserver = null; translationObserverRoot = null; }
   }
 });
 
