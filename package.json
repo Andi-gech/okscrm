@@ -16,5 +16,8 @@
     "dist:win": "npm --workspace desktop run dist:win",
     "dist:msi": "npm --workspace desktop run dist:msi",
     "dist:nsis": "npm --workspace desktop run dist:nsis"
+  },
+  "optionalDependencies": {
+    "@rollup/rollup-linux-x64-gnu": "4.69.3"
   }
 }
