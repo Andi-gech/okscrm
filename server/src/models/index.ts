@@ -27,7 +27,7 @@ const telegramAccountSchema = new Schema({
 }, { timestamps: true });
 
 telegramAccountSchema.index({ orgId: 1, telegramUserId: 1 });
-telegramAccountSchema.index({ orgId: 1, assignedAgentId: 1 });
+telegramAccountSchema.index({ orgId: 1, assignedAgentId: 1, createdAt: -1 });
 telegramAccountSchema.index({ orgId: 1, phoneNorm: 1 });
 
 const leadContactSchema = new Schema({
@@ -100,6 +100,8 @@ const quickReplyTemplateSchema = new Schema({
   title: { type: String, required: true, trim: true, maxlength: 100 },
   content: { type: String, required: true, maxlength: 5000 }
 }, { timestamps: true });
+
+quickReplyTemplateSchema.index({ orgId: 1, createdAt: -1 });
 
 export const Organization: Model<any> = mongoose.models.Organization ?? mongoose.model("Organization", organizationSchema);
 export const TelegramAccount: Model<any> = mongoose.models.TelegramAccount ?? mongoose.model("TelegramAccount", telegramAccountSchema);
