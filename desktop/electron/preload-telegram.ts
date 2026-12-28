@@ -1009,7 +1009,8 @@ window.addEventListener("load", () => {
   detectIdentity();
   watchDom();
   scanChatList();
-  setInterval(detectIdentity, 6000);
+  // Identity changes rarely and the renderer dedupes PATCHes; 10s is plenty.
+  setInterval(detectIdentity, 10000);
   setTimeout(scanChatList, 1500);
   setTimeout(scanChatList, 4000);
   setTimeout(() => void scanUnreadFromIndexedDb(), 2000);
@@ -2115,7 +2116,9 @@ ipcRenderer.on("tg:registered-peers", (_event, payload: any) => {
 });
 // Re-poll periodically so a client claimed elsewhere a moment ago gets badged
 // without the agent having to scroll or reopen anything.
-window.setInterval(() => { if (document.hidden) return; lastChatListKey = ""; lastChatListCheapKey = ""; scanChatList(); }, 12000);
+// Forced re-scan safety net only: real changes arrive via DOM/IndexedDB
+// scans and hashchange. 12s forced scans were a steady request stream.
+window.setInterval(() => { if (document.hidden) return; lastChatListKey = ""; lastChatListCheapKey = ""; scanChatList(); }, 60000);
 window.setInterval(() => { if (document.hidden) return; lastDbChatListKey = ""; void scanChatListFromIndexedDB(true); }, 60000);
 window.setInterval(() => { if (!document.hidden) applyHeartMarkers(); }, 5000);
 // Runs even while this account is hidden so every session card stays current.
