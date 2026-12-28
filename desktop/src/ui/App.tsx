@@ -251,6 +251,13 @@ export default function App() {
   // instead of firing them together and having every batch after the first
   // rejected.
   const lookupQueues = useRef(new Map<string, { chain: Promise<void>; lastAt: number }>());
+  // Server-load guards: identity PATCHes, peer checks, chat-list lookups and
+  // workspace reloads are deduplicated/throttled below so chat activity
+  // cannot turn into a request storm against the API rate limit.
+  const lastIdentitySentRef = useRef(new Map<string, string>());
+  const lastPeerCheckRef = useRef(new Map<string, number>());
+  const lastChatListSentRef = useRef(new Map<string, { key: string; at: number }>());
+  const lastWorkspaceLoadRef = useRef(0);
 
   activeAccountRef.current = activeAccount;
 
@@ -444,6 +451,11 @@ export default function App() {
           if (payload.phoneNumber) body.phoneNumber = String(payload.phoneNumber);
           if (payload.profilePhoto) body.profilePhoto = String(payload.profilePhoto);
         }
+        // Identity is reported by two sources and on every reconnect; only
+        // PATCH when something actually changed since the last send.
+        const signature = JSON.stringify(body);
+        if (lastIdentitySentRef.current.get(payload.accountId) === signature) return;
+        lastIdentitySentRef.current.set(payload.accountId, signature);
         await api.request(`/api/agent/telegram-accounts/${payload.accountId}`, {
           method: "PATCH",
           body: JSON.stringify(body)
@@ -462,7 +474,10 @@ export default function App() {
           }
           if (saved) setAccounts((prev) => prev.map((a) => a._id === saved._id ? { ...a, duplicateOf: saved.duplicateOf ?? null } : a));
         });
-      } catch {}
+      } catch {
+        // Allow the next identity report to retry a failed PATCH.
+        lastIdentitySentRef.current.delete(payload.accountId);
+      }
     });
     return () => { offIdentity(); };
   }, [api, user]);
@@ -479,6 +494,13 @@ export default function App() {
       try {
         const accountId = String(peer.accountId);
         const peerKey = `${accountId}:${peer.peerId}`;
+        // Peer reports re-fire on every incoming message in the open chat.
+        // The claim/duplicate answer cannot change that fast, so check the
+        // same peer at most once per 10 seconds per account.
+        const checkKey = `${peerKey}:${peer.isArchived ? "archived" : "open"}`;
+        const now = Date.now();
+        if (now - (lastPeerCheckRef.current.get(checkKey) ?? 0) < 10_000) return;
+        lastPeerCheckRef.current.set(checkKey, now);
         const isActiveView = accountId === activeAccountRef.current;
         if (isActiveView && lastCheckedPeer.current !== peerKey) setDuplicate(null);
         // Remember the open conversation per account so the right-rail Chat
@@ -531,7 +553,14 @@ export default function App() {
           // Never open another agent's record as if it belonged to this agent.
           if (result?.lead && !(result.isDuplicate && !result.isOwnLead)) setSelectedLead(result.lead);
         }
-        loadWorkspace().catch(() => {});
+        // A full workspace reload is 3 HTTP requests; doing it after every
+        // peer check was the fastest way to hit the API rate limit. Reload
+        // immediately only when something new was claimed, else at most
+        // once per 20 seconds.
+        if (result?.isNewLead || result?.isReclaimed || Date.now() - lastWorkspaceLoadRef.current > 20_000) {
+          lastWorkspaceLoadRef.current = Date.now();
+          loadWorkspace().catch(() => {});
+        }
       } catch (e) { setError(String(e)); }
     });
 
@@ -543,6 +572,13 @@ export default function App() {
         : Array.isArray(payload.peerIds) ? payload.peerIds.map((id: string) => ({ telegramUserId: id })) : [];
       if (!peers.length) return;
       const accountId = String(payload.accountId);
+      // DOM and IndexedDB scans report the same list, and forced re-scans
+      // repeat it unchanged. Send an identical list at most once per 45s;
+      // any new/changed peer changes the key and goes through immediately.
+      const listKey = peers.map((p: any) => `${p.telegramUserId}:${p.telegramUsername || ""}:${p.phoneNumber || ""}`).join(",");
+      const lastList = lastChatListSentRef.current.get(accountId);
+      if (lastList && lastList.key === listKey && Date.now() - lastList.at < 45_000) return;
+      lastChatListSentRef.current.set(accountId, { key: listKey, at: Date.now() });
       const requestBody = {
         accountId,
         autoImport: true,
