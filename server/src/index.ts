@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import Fastify from "fastify";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
@@ -16,12 +16,19 @@ import type { AppUser } from "./types.js";
 import { classify, effectiveContacts, isNumericId, normPhone, normUsername } from "./duplicates.js";
 
 mongoose.set("strictQuery", true);
+// Two drivers share one Atlas cluster; cap each pool so a burst of agents
+// cannot exhaust the cluster's connection limit. Queries here are short, so
+// a small pool queues briefly instead of opening hundreds of connections.
 await mongoose.connect(env.MONGODB_URI, {
   serverSelectionTimeoutMS: env.MONGO_SERVER_SELECTION_TIMEOUT_MS,
-  autoIndex: !env.IS_PRODUCTION
+  autoIndex: !env.IS_PRODUCTION,
+  maxPoolSize: 5,
+  minPoolSize: 0
 });
 const mongoClient = new MongoClient(env.MONGODB_URI, {
-  serverSelectionTimeoutMS: env.MONGO_SERVER_SELECTION_TIMEOUT_MS
+  serverSelectionTimeoutMS: env.MONGO_SERVER_SELECTION_TIMEOUT_MS,
+  maxPoolSize: 5,
+  minPoolSize: 0
 });
 await mongoClient.connect();
 const auth = createAuth(mongoClient.db());
@@ -40,6 +47,9 @@ const app = Fastify({
       censor: "[redacted]"
     }
   },
+  // Per-request logs are pure overhead at scan/poll volume; application
+  // logs still honour LOG_LEVEL. Re-enable request logs with debug/trace.
+  disableRequestLogging: !["debug", "trace"].includes(env.LOG_LEVEL),
   bodyLimit: env.BODY_LIMIT_BYTES,
   // proxy-addr accepts a hop count at runtime even though Fastify's type only
   // documents boolean/string forms.
@@ -173,8 +183,30 @@ const ownerRegistrationGuard = async (request: any, reply: any) => {
   }
 };
 
+// Every HTTP request used to do a fresh session lookup in Mongo. Agents
+// poll/scan constantly, so cache the resolved session briefly per credential.
+// 20s keeps deactivation lag tiny while removing most lookups. The cache key
+// is a hash, never the credential itself.
+const SESSION_CACHE_MS = 20_000;
+const sessionCache = new Map<string, { session: any; expires: number }>();
+async function getSessionCached(headers: Headers) {
+  const credential = headers.get("authorization") ?? headers.get("cookie") ?? "";
+  if (!credential) return auth.api.getSession({ headers });
+  const key = createHash("sha256").update(credential).digest("hex");
+  const hit = sessionCache.get(key);
+  if (hit && hit.expires > Date.now()) return hit.session;
+  const session = await auth.api.getSession({ headers });
+  if (session?.user) {
+    if (sessionCache.size > 1000) sessionCache.clear();
+    sessionCache.set(key, { session, expires: Date.now() + SESSION_CACHE_MS });
+  } else {
+    sessionCache.delete(key);
+  }
+  return session;
+}
+
 const authenticate = async (request: any, reply: any) => {
-  const session = await auth.api.getSession({ headers: fromNodeHeaders(request.headers) });
+  const session = await getSessionCached(fromNodeHeaders(request.headers));
   if (!session?.user || session.user.isActive !== true) {
     return reply.code(401).send({ error: "Unauthorized or inactive account" });
   }
@@ -300,7 +332,8 @@ app.patch("/api/owner/agents/:id/status", { preHandler: ownerOnly }, async (requ
 });
 
 app.get("/api/owner/telegram-accounts", { preHandler: ownerOnly }, async (request: any) =>
-  TelegramAccount.find({ orgId: orgId(request.user) }).sort({ createdAt: -1 }).lean());
+  // proxyUrl can embed credentials and the owner UI never uses it; don't ship it.
+  TelegramAccount.find({ orgId: orgId(request.user) }, { proxyUrl: 0 }).sort({ createdAt: -1 }).lean());
 
 app.post("/api/owner/telegram-accounts", { preHandler: ownerOnly }, async (request: any, reply) => {
   const body = z.object({ label: z.string().trim().min(1).max(80), phoneNumber: z.string().max(40).optional(), proxyUrl: proxyUrlSchema.optional(), assignedAgentId: z.string().nullable().optional() }).parse(request.body);
@@ -456,7 +489,11 @@ app.patch("/api/agent/telegram-accounts/:id", { preHandler: authenticate }, asyn
       }
     }
   }
-  return { ...account.toObject(), duplicateOf: duplicateOf ? { _id: duplicateOf._id, label: duplicateOf.label, telegramUsername: duplicateOf.telegramUsername ?? "" } : null };
+  // The client only reads _id/label/telegramUsername/duplicateOf from this
+  // response; profilePhoto is a large data URL and proxyUrl may embed
+  // credentials, so omit both.
+  const { profilePhoto: _photo, proxyUrl: _proxy, ...accountPublic } = account.toObject();
+  return { ...accountPublic, duplicateOf: duplicateOf ? { _id: duplicateOf._id, label: duplicateOf.label, telegramUsername: duplicateOf.telegramUsername ?? "" } : null };
 });
 
 app.delete("/api/agent/telegram-accounts/:id", { preHandler: authenticate }, async (request: any, reply) => {
@@ -495,7 +532,9 @@ app.get("/api/leads", { preHandler: authenticate }, async (request: any) => {
     ...(request.user.role === "AGENT" ? { claimedByAgentId: request.user.id } : {}),
     ...(query.stage ? { leadStage: query.stage } : {}),
     ...(query.archived !== undefined ? { isArchived: query.archived } : { isArchived: false })
-  }).sort({ updatedAt: -1 }).limit(query.limit).lean();
+    // contacts/norm keys are server-side matching data; excluding them keeps
+    // the frequently reloaded lead list small.
+  }, { contacts: 0, usernameNorm: 0, phoneNorm: 0 }).sort({ updatedAt: -1 }).limit(query.limit).lean();
 });
 
 app.patch("/api/leads/:id", { preHandler: authenticate }, async (request: any, reply) => {
@@ -538,7 +577,10 @@ const io = { to: (_room: string) => ({ emit: (_event: string, _payload?: unknown
       accountId: string; label: string; agentName: string;
       telegramUsername: string; phoneNumber: string;
     }[];
-    const docs = await TelegramAccount.find({ orgId: oid, _id: { $in: ids } }).lean();
+    const docs = await TelegramAccount.find(
+      { orgId: oid, _id: { $in: ids } },
+      { label: 1, telegramUsername: 1, phoneNumber: 1 }
+    ).lean();
     const byId = new Map(docs.map((d: any) => [String(d._id), d]));
     return contacts.map((c: any) => {
       const account = byId.get(String(c.accountId)) as any;
@@ -560,7 +602,16 @@ const io = { to: (_room: string) => ({ emit: (_event: string, _payload?: unknown
   // happens to auto-import a chat is treated as the owner and every other
   // session flags that entire chat list as "already contacted from another
   // account". Group the cluster by Telegram user id or normalised phone.
+  // Account identity sets change rarely but were re-queried on every peer
+  // check and chat-list scan. Cache them for a minute per org/account.
+  const IDENTITY_CACHE_MS = 60_000;
+  const sameLoginCache = new Map<string, { ids: string[]; expires: number }>();
+  const ownTelegramIdsCache = new Map<string, { ids: Set<string>; expires: number }>();
+
   const sameLoginAccountIdsFor = async (oid: Types.ObjectId, account: any): Promise<string[]> => {
+    const cacheKey = `${oid}:${account._id}:${account.telegramUserId ?? ""}:${normPhone(account.phoneNumber)}`;
+    const hit = sameLoginCache.get(cacheKey);
+    if (hit && hit.expires > Date.now()) return hit.ids;
     const ids = new Set<string>([String(account._id)]);
     const or: Record<string, unknown>[] = [];
     if (account.telegramUserId) or.push({ telegramUserId: String(account.telegramUserId) });
@@ -569,13 +620,33 @@ const io = { to: (_room: string) => ({ emit: (_event: string, _payload?: unknown
       or.push({ phoneNorm: phone });
       if (account.phoneNumber) or.push({ phoneNumber: account.phoneNumber });
     }
-    if (!or.length) return Array.from(ids);
-    const others = await TelegramAccount.find(
-      { orgId: oid, _id: { $ne: account._id }, $or: or },
-      { _id: 1 }
+    if (or.length) {
+      const others = await TelegramAccount.find(
+        { orgId: oid, _id: { $ne: account._id }, $or: or },
+        { _id: 1 }
+      ).lean();
+      for (const other of others) ids.add(String((other as any)._id));
+    }
+    const result = Array.from(ids);
+    if (sameLoginCache.size > 1000) sameLoginCache.clear();
+    sameLoginCache.set(cacheKey, { ids: result, expires: Date.now() + IDENTITY_CACHE_MS });
+    return result;
+  };
+
+  // Telegram user ids of our own sessions in an org, for the "not a client"
+  // check. Cached like the same-login sets above.
+  const ownTelegramIdsFor = async (oid: Types.ObjectId): Promise<Set<string>> => {
+    const key = String(oid);
+    const hit = ownTelegramIdsCache.get(key);
+    if (hit && hit.expires > Date.now()) return hit.ids;
+    const rows = await TelegramAccount.find(
+      { orgId: oid, telegramUserId: { $nin: ["", null] } },
+      { telegramUserId: 1 }
     ).lean();
-    for (const other of others) ids.add(String((other as any)._id));
-    return Array.from(ids);
+    const ids = new Set((rows as any[]).map((r) => String(r.telegramUserId)));
+    if (ownTelegramIdsCache.size > 1000) ownTelegramIdsCache.clear();
+    ownTelegramIdsCache.set(key, { ids, expires: Date.now() + IDENTITY_CACHE_MS });
+    return ids;
   };
 
   app.post("/api/leads/check-or-claim", { preHandler: authenticate }, async (request: any, reply) => {
@@ -611,8 +682,7 @@ const io = { to: (_room: string) => ({ emit: (_event: string, _payload?: unknown
 
       // Our own Telegram sessions are not clients.
       if (isNumericId(telegramUserId)) {
-        const own = await TelegramAccount.findOne({ orgId: oid, telegramUserId }).lean();
-        if (own) {
+        if ((await ownTelegramIdsFor(oid)).has(telegramUserId)) {
           const result = { isDuplicate: false, isInternalAccount: true };
         return reply.send(result);
         }
@@ -741,11 +811,21 @@ const io = { to: (_room: string) => ({ emit: (_event: string, _payload?: unknown
       } else if (account) {
         const entry = lead.contacts.find((c: any) => String(c.accountId) === accountId);
         if (entry) {
-          entry.lastSeenAt = new Date();
-          if (!entry.accountTelegramUserId && (account as any).telegramUserId) entry.accountTelegramUserId = (account as any).telegramUserId;
-          if (!entry.accountUsername && (account as any).telegramUsername) entry.accountUsername = (account as any).telegramUsername;
-          if (!entry.accountPhoneNumber && (account as any).phoneNumber) entry.accountPhoneNumber = (account as any).phoneNumber;
-          dirty = true;
+          // Peer checks fire on every incoming message; writing lastSeenAt
+          // each time is a Mongo write per message. Refresh at most every
+          // 5 minutes, or when a snapshot field is still missing.
+          const stale = !entry.lastSeenAt || (Date.now() - new Date(entry.lastSeenAt).getTime() > 5 * 60 * 1000);
+          const snapMissing =
+            (!entry.accountTelegramUserId && (account as any).telegramUserId) ||
+            (!entry.accountUsername && (account as any).telegramUsername) ||
+            (!entry.accountPhoneNumber && (account as any).phoneNumber);
+          if (stale || snapMissing) {
+            entry.lastSeenAt = new Date();
+            if (!entry.accountTelegramUserId && (account as any).telegramUserId) entry.accountTelegramUserId = (account as any).telegramUserId;
+            if (!entry.accountUsername && (account as any).telegramUsername) entry.accountUsername = (account as any).telegramUsername;
+            if (!entry.accountPhoneNumber && (account as any).phoneNumber) entry.accountPhoneNumber = (account as any).phoneNumber;
+            dirty = true;
+          }
         }
       }
       if (lead.isArchived) { lead.isArchived = false; dirty = true; }
@@ -797,6 +877,8 @@ const io = { to: (_room: string) => ({ emit: (_event: string, _payload?: unknown
         })).max(300)
       }).parse(payload);
       const oid = orgId(user);
+      // The same peer can appear twice in one scan payload; process each once.
+      const peers = Array.from(new Map(data.peers.map((p) => [p.telegramUserId, p])).values());
       const account = await TelegramAccount.findOne({
         _id: data.accountId, orgId: oid,
         ...(user.role === "AGENT" ? { assignedAgentId: user.id } : {})
@@ -809,14 +891,20 @@ const io = { to: (_room: string) => ({ emit: (_event: string, _payload?: unknown
 
       // De-duplicate identities and index the matching leads in memory so the
       // per-peer lookup below is O(1) instead of a linear scan over every lead.
-      const ids = Array.from(new Set(data.peers.map(p => p.telegramUserId)));
-      const usernames = Array.from(new Set(data.peers.map(p => normUsername(p.telegramUsername)).filter(Boolean)));
-      const phones = Array.from(new Set(data.peers.map(p => normPhone(p.phoneNumber)).filter(Boolean)));
+      const ids = Array.from(new Set(peers.map(p => p.telegramUserId)));
+      const usernames = Array.from(new Set(peers.map(p => normUsername(p.telegramUsername)).filter(Boolean)));
+      const phones = Array.from(new Set(peers.map(p => normPhone(p.phoneNumber)).filter(Boolean)));
       const or: Record<string, unknown>[] = [{ telegramUserId: { $in: ids } }];
       if (usernames.length) or.push({ usernameNorm: { $in: usernames } });
       if (phones.length) or.push({ phoneNorm: { $in: phones } });
       const [leads, ownAccounts] = await Promise.all([
-        Lead.find({ orgId: oid, isArchived: false, leadStage: { $ne: "LOST" }, $or: or }).lean(),
+        // Project only matching/classification fields; notes and CRM fields
+        // would make every 300-peer scan payload needlessly large.
+        Lead.find(
+          { orgId: oid, isArchived: false, leadStage: { $ne: "LOST" }, $or: or },
+          { telegramUserId: 1, telegramUsername: 1, usernameNorm: 1, phoneNumber: 1, phoneNorm: 1,
+            contacts: 1, claimedByAgentId: 1, claimedByAgentName: 1, claimedViaAccountId: 1, clientName: 1 }
+        ).lean(),
         TelegramAccount.find({ orgId: oid, telegramUserId: { $in: ids } }, { telegramUserId: 1 }).lean()
       ]);
       const ownIds = new Set(ownAccounts.map((a: any) => a.telegramUserId));
@@ -849,7 +937,10 @@ const io = { to: (_room: string) => ({ emit: (_event: string, _payload?: unknown
       }> = {};
       const registeredIds = new Set<string>();
       let imported = 0;
-      for (const peer of data.peers) {
+      // Backfill/lastSeen writes are collected and sent as one bulkWrite
+      // instead of one awaited updateOne per lead in the scan.
+      const writeOps: any[] = [];
+      for (const peer of peers) {
         if (ownIds.has(peer.telegramUserId)) continue;
         const username = normUsername(peer.telegramUsername);
         const phone = normPhone(peer.phoneNumber);
@@ -923,7 +1014,8 @@ const io = { to: (_room: string) => ({ emit: (_event: string, _payload?: unknown
           if (phone && !lead.phoneNorm) { backfill.phoneNorm = phone; if (!lead.phoneNumber) backfill.phoneNumber = peer.phoneNumber; }
           if (isNumericId(peer.telegramUserId) && !isNumericId(String(lead.telegramUserId))) backfill.telegramUserId = peer.telegramUserId;
           if (Object.keys(backfill).length) {
-            try { await Lead.updateOne({ _id: leadId }, { $set: backfill }); Object.assign(lead, backfill); } catch {}
+            writeOps.push({ updateOne: { filter: { _id: leadId }, update: { $set: backfill } } });
+            Object.assign(lead, backfill);
           }
           if (lead.claimedByAgentId === user.id) {
             const contacts = effectiveContacts(lead);
@@ -933,21 +1025,22 @@ const io = { to: (_room: string) => ({ emit: (_event: string, _payload?: unknown
               const stale = !lastSeen || (Date.now() - new Date(lastSeen).getTime() > 5 * 60 * 1000);
               const snapMissing = !(mine as any).accountUsername && (account as any).telegramUsername;
               if (stale || snapMissing) {
-                try {
-                  await Lead.updateOne(
-                    { _id: leadId, "contacts.accountId": (account as any)._id },
-                    { $set: {
-                      "contacts.$.lastSeenAt": new Date(),
-                      ...(!(mine as any).accountTelegramUserId && (account as any).telegramUserId ? { "contacts.$.accountTelegramUserId": (account as any).telegramUserId } : {}),
-                      ...(snapMissing ? { "contacts.$.accountUsername": (account as any).telegramUsername } : {}),
-                      ...(!(mine as any).accountPhoneNumber && (account as any).phoneNumber ? { "contacts.$.accountPhoneNumber": (account as any).phoneNumber } : {})
-                    } }
-                  );
-                } catch {}
+                writeOps.push({ updateOne: {
+                  filter: { _id: leadId, "contacts.accountId": (account as any)._id },
+                  update: { $set: {
+                    "contacts.$.lastSeenAt": new Date(),
+                    ...(!(mine as any).accountTelegramUserId && (account as any).telegramUserId ? { "contacts.$.accountTelegramUserId": (account as any).telegramUserId } : {}),
+                    ...(snapMissing ? { "contacts.$.accountUsername": (account as any).telegramUsername } : {}),
+                    ...(!(mine as any).accountPhoneNumber && (account as any).phoneNumber ? { "contacts.$.accountPhoneNumber": (account as any).phoneNumber } : {})
+                  } }
+                } });
               }
             }
           }
         }
+      }
+      if (writeOps.length) {
+        try { await Lead.bulkWrite(writeOps, { ordered: false }); } catch {}
       }
       const result = { accountId, duplicates, imported, registeredIds: Array.from(registeredIds) };
       return reply.send(result);
